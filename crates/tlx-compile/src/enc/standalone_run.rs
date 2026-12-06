@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use tlx_eval::InterpModel;
-use tlx_native::build::{build_exe, build_exe_pgo, BuildOptions};
+use tlx_native::build::{build_exe, build_exe_pgo, spawn_managed_child, BuildOptions};
 use tlx_runtime::io::SpillMode;
 use tlx_runtime::queue::BlockKinds;
 use tlx_runtime::{outdegree_from_counts, rebuild_trace_from_fps, LiveStats, Model, Options, Outcome, Report, Stats};
@@ -57,7 +57,7 @@ pub(super) fn opts_eligible(base: &InterpModel, opts: &Options, settings: &Setti
         return false;
     }
     let env = tlx_base::knobs::Env::process();
-    if env.flag("TLX_NO_STANDALONE") || env.is_set("TLX_CC_AT_EXIT_MS") || env.is_set("TLX_CC_DELAY_MS") {
+    if env.flag("TLX_NO_STANDALONE") || env.flag("TLX_CC_SANITIZE") || env.is_set("TLX_CC_AT_EXIT_MS") || env.is_set("TLX_CC_DELAY_MS") {
         return false;
     }
     if !tlx_native::build::compiler_available(&BuildOptions::default().cc) {
@@ -70,15 +70,17 @@ pub(super) fn opts_eligible(base: &InterpModel, opts: &Options, settings: &Setti
 /// Returns `Some(Report)` on a complete verdict (`Ok`, safety violation,
 /// deadlock, or `FpSetFull`), or `None` to fall back transparently to
 /// `tlx_runtime::explore_from`.
-pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Option<Report<EState>> {
+pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_announced: &mut bool) -> Option<Report<EState>> {
     if !opts_eligible(&m.base, opts, settings) || m.value_store().is_some() {
         return None;
     }
     let src = m.standalone_src.as_deref()?;
     let build_opts = BuildOptions::default();
+    let fp_cfg = opts.fp.within(opts.maxmem);
+    let can_spill = !fp_cfg.fixed && opts.spill.enabled();
     let use_pgo = tlx_base::knobs::Env::process().flag("TLX_PGO");
     let exe = if use_pgo {
-        let train_fp_init = if opts.fp.limit >= (1 << 21) && !opts.fp.fixed { 1usize << 21 } else { opts.fp.initial };
+        let train_fp_init = if fp_cfg.limit >= (1 << 21) && !fp_cfg.fixed { 1usize << 21 } else { fp_cfg.initial };
         let train_args = vec![
             "--workers".into(),
             opts.workers.max(1).to_string(),
@@ -87,7 +89,13 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
             "--fp-init".into(),
             train_fp_init.to_string(),
             "--fp-limit".into(),
-            opts.fp.limit.to_string(),
+            fp_cfg.limit.to_string(),
+            "--fp-fixed".into(),
+            if fp_cfg.fixed { "1" } else { "0" }.into(),
+            "--can-spill".into(),
+            if can_spill { "1" } else { "0" }.into(),
+            "--maxmem".into(),
+            opts.maxmem.to_string(),
             "--train-ms".into(),
             "400".into(),
             "--train-states".into(),
@@ -114,9 +122,10 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
     let mut cmd = Command::new(&exe);
     cmd.args(["--workers", &opts.workers.max(1).to_string()])
         .args(["--deadlock", if opts.check_deadlock { "1" } else { "0" }])
-        .args(["--fp-init", &opts.fp.initial.to_string()])
-        .args(["--fp-limit", &opts.fp.limit.to_string()])
-        .args(["--fp-fixed", if opts.fp.fixed { "1" } else { "0" }])
+        .args(["--fp-init", &fp_cfg.initial.to_string()])
+        .args(["--fp-limit", &fp_cfg.limit.to_string()])
+        .args(["--fp-fixed", if fp_cfg.fixed { "1" } else { "0" }])
+        .args(["--can-spill", if can_spill { "1" } else { "0" }])
         .args(["--maxmem", &opts.maxmem.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -126,8 +135,8 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
         cmd.args(["--progress-every-ms", &p.every.as_millis().max(1).to_string()]);
     }
 
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
+    let mut child = spawn_managed_child(&mut cmd).ok()?;
+    let stdout = child.take_stdout()?;
     let reader = BufReader::new(stdout);
 
     let mut init_distinct_seen = 0u64;
@@ -135,6 +144,7 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
     let mut result_status: Option<i32> = None;
     let mut outdeg_counts = [0u64; 32];
     let mut trace_fps: Vec<u64> = Vec::new();
+    let mut trace_err = false;
 
     for line in reader.lines() {
         let Ok(line) = line else { break };
@@ -143,8 +153,11 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
             Some("I") => {
                 if let (Some(ig), Some(id)) = (parts.next().and_then(|s| s.parse().ok()), parts.next().and_then(|s| s.parse().ok())) {
                     init_distinct_seen = id;
-                    if let Some(p) = &opts.progress {
-                        (p.init_done)(ig, id);
+                    if !*init_announced {
+                        *init_announced = true;
+                        if let Some(p) = &opts.progress {
+                            (p.init_done)(ig, id);
+                        }
                     }
                 }
             }
@@ -183,10 +196,16 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
                     }
                 }
             }
-            Some("T") => {
-                let _len = parts.next();
-                trace_fps = parts.filter_map(|s| s.parse::<u64>().ok()).collect();
-            }
+            Some("T") => match parts.next() {
+                Some("ERR") | None => trace_err = true,
+                Some(len_tok) => {
+                    let expected = len_tok.parse::<usize>().ok();
+                    trace_fps = parts.filter_map(|s| s.parse::<u64>().ok()).collect();
+                    if expected != Some(trace_fps.len()) {
+                        trace_err = true;
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -198,6 +217,10 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Opti
     let st = result_status?;
     let vals = result_line?;
     if !matches!(st, ST_OK | ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK | ST_FP_FULL) {
+        return None;
+    }
+    let needs_trace = matches!(st, ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK);
+    if needs_trace && (trace_err || trace_fps.is_empty()) {
         return None;
     }
 

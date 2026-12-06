@@ -30,11 +30,12 @@ struct SymCGen {
     u32_tables: HashMap<Vec<u32>, String>,
     statics: String,
     next_id: usize,
+    max_sort_ew: usize,
 }
 
 impl SymCGen {
     fn new() -> Self {
-        Self { u64_tables: HashMap::new(), u32_tables: HashMap::new(), statics: String::new(), next_id: 0 }
+        Self { u64_tables: HashMap::new(), u32_tables: HashMap::new(), statics: String::new(), next_id: 0, max_sort_ew: 0 }
     }
 
     fn fresh(&mut self) -> usize {
@@ -216,6 +217,7 @@ impl SymCGen {
             PermPlan::Sorted { elem, elem_words, words } => {
                 let k = self.fresh();
                 let ew = *elem_words;
+                self.max_sort_ew = self.max_sort_ew.max(ew);
                 writeln!(
                     out,
                     "{pad}{{ const uint64_t *as{k} = {src}; uint64_t *ad{k} = {dst}; uint64_t an{k} = as{k}[0]; ad{k}[0] = an{k};"
@@ -318,6 +320,7 @@ impl SymCGen {
                 )
                 .unwrap();
                 if !key.is_identity() {
+                    self.max_sort_ew = self.max_sort_ew.max(ew);
                     writeln!(out, "{pad}  if (sn{k} > 1) tlx_sym_sort_entries(dm{k} + 1, sn{k}, {ew}u, {kw}u);").unwrap();
                 }
                 writeln!(out, "{pad}}}").unwrap();
@@ -491,23 +494,24 @@ pub(crate) fn generate_sym_fp_c(group: &[Vec<PermPlan>], order: &[usize], layout
     writeln!(body, "}}\n").unwrap();
 
     let mut out = String::with_capacity(cg.statics.len() + body.len() + 512);
-    if body.contains("tlx_sym_sort_entries") {
-        out.push_str(
-            "static void tlx_sym_sort_entries(uint64_t *arr, uint64_t n, uint32_t ew, uint32_t kw) {\n\
-               uint64_t tmp[64];\n\
-               uint64_t *key = ew <= 64u ? tmp : (uint64_t *)malloc((size_t)ew * 8u);\n\
-               for (uint64_t i = 1; i < n; i++) {\n\
+    if cg.max_sort_ew > 0 {
+        let max_ew = cg.max_sort_ew;
+        writeln!(
+            out,
+            "static void tlx_sym_sort_entries(uint64_t *arr, uint64_t n, uint32_t ew, uint32_t kw) {{\n\
+               uint64_t key[{max_ew}];\n\
+               for (uint64_t i = 1; i < n; i++) {{\n\
                  memcpy(key, arr + i * ew, (size_t)ew * 8u);\n\
                  uint64_t j = i;\n\
-                 while (j > 0 && tlx_cmpw(arr + (j - 1) * ew, key, kw) > 0) {\n\
+                 while (j > 0 && tlx_cmpw(arr + (j - 1) * ew, key, kw) > 0) {{\n\
                    memcpy(arr + j * ew, arr + (j - 1) * ew, (size_t)ew * 8u);\n\
                    j--;\n\
-                 }\n\
+                 }}\n\
                  memcpy(arr + j * ew, key, (size_t)ew * 8u);\n\
-               }\n\
-               if (ew > 64u) free(key);\n\
-             }\n",
-        );
+               }}\n\
+             }}"
+        )
+        .unwrap();
     }
     out.push_str(&cg.statics);
     out.push_str(&body);

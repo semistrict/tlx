@@ -259,9 +259,34 @@ fn run_check(
             (None, None) => Start::Init,
         };
         let (r, resume_point) = if matches!(start, Start::Init) {
-            match super::standalone_run::try_run(&m, opts, settings) {
+            let mut init_announced = false;
+            match super::standalone_run::try_run(&m, opts, settings, &mut init_announced) {
                 Some(report) => (report, None),
-                None => explore_from(&m, opts, start, retain),
+                None => {
+                    if m.standalone_src.is_some() && m.native.is_none() && !settings.no_native {
+                        m = spec.model_with(&base, settings, attempt, false);
+                        m.restartable = !spec.fallback;
+                        if attempt > first {
+                            m.note_restart();
+                        }
+                        m.speculation = spec.encode(attempt);
+                        m.checkpoint_store = spec.store.clone();
+                    }
+                    let fallback_opts = (init_announced && opts.progress.is_some()).then(|| {
+                        let p = opts.progress.as_ref().unwrap();
+                        Options {
+                            progress: Some(tlx_runtime::Progress {
+                                first: p.first,
+                                every: p.every,
+                                report: p.report.clone(),
+                                init_done: Arc::new(|_, _| {}),
+                            }),
+                            ..opts.clone()
+                        }
+                    });
+                    let run_opts = fallback_opts.as_ref().unwrap_or(opts);
+                    explore_from(&m, run_opts, start, retain)
+                }
             }
         } else {
             explore_from(&m, opts, start, retain)

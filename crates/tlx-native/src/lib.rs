@@ -30,52 +30,39 @@ pub fn fp_words(s: &[u64]) -> u64 {
     let n = s.len() as u64;
     let mut h0 = K4 ^ n;
     if s.len() <= 4 {
-        let (a, b) = match s {
-            [] => (K0, K1),
-            [w0] => (*w0 ^ K0, K1 ^ h0),
-            [w0, w1] => (*w0 ^ K0, *w1 ^ K1),
-            [w0, w1, w2] => {
-                let t = wymix(*w0 ^ K0, *w1 ^ K1);
-                (*w2 ^ K2, t ^ K3)
-            }
-            [w0, w1, w2, w3] => {
-                let a = wymix(*w0 ^ K0, *w1 ^ K1);
-                let b = wymix(*w2 ^ K2, *w3 ^ K3);
-                return wymix(a ^ h0, b ^ K5);
-            }
+        let m = match s {
+            [] => K0,
+            [w0] => wymix(*w0 ^ K0, K1),
+            [w0, w1] => wymix(*w0 ^ K0, K1) ^ wymix(*w1 ^ K2, K3),
+            [w0, w1, w2] => wymix(*w0 ^ K0, K1) ^ wymix(*w1 ^ K2, K3) ^ wymix(*w2 ^ K4, K5),
+            [w0, w1, w2, w3] => wymix(*w0 ^ K0, K1) ^ wymix(*w1 ^ K2, K3) ^ wymix(*w2 ^ K4, K5) ^ wymix(*w3 ^ K1, K2),
             _ => unreachable!(),
         };
-        return wymix(wymix(a, b) ^ h0, K5 ^ n);
+        return wymix(m ^ h0, K5 ^ n);
     }
     let mut h1 = K5 ^ n;
     let mut h2 = K0 ^ n;
     let mut h3 = K1 ^ n;
-    let mut chunks = s.chunks_exact(8);
+    let mut chunks = s.chunks_exact(4);
     for c in &mut chunks {
-        h0 = wymix(c[0] ^ K0, c[1] ^ h0);
-        h1 = wymix(c[2] ^ K1, c[3] ^ h1);
-        h2 = wymix(c[4] ^ K2, c[5] ^ h2);
-        h3 = wymix(c[6] ^ K3, c[7] ^ h3);
+        h0 = wymix(c[0] ^ h0, K0);
+        h1 = wymix(c[1] ^ h1, K1);
+        h2 = wymix(c[2] ^ h2, K2);
+        h3 = wymix(c[3] ^ h3, K3);
     }
-    let mut rem = chunks.remainder();
-    if let [w0, w1, rest @ ..] = rem {
-        h0 = wymix(*w0 ^ K0, *w1 ^ h0);
-        rem = rest;
+    let rem = chunks.remainder();
+    if let Some(&w) = rem.first() {
+        h0 = wymix(w ^ h0, K0);
     }
-    if let [w0, w1, rest @ ..] = rem {
-        h1 = wymix(*w0 ^ K1, *w1 ^ h1);
-        rem = rest;
+    if let Some(&w) = rem.get(1) {
+        h1 = wymix(w ^ h1, K1);
     }
-    if let [w0, w1, rest @ ..] = rem {
-        h2 = wymix(*w0 ^ K2, *w1 ^ h2);
-        rem = rest;
+    if let Some(&w) = rem.get(2) {
+        h2 = wymix(w ^ h2, K2);
     }
-    if let [w0] = rem {
-        h3 = wymix(*w0 ^ K3, h3 ^ K4);
-    }
-    let a = wymix(h0 ^ K4, h1 ^ K5);
-    let b = wymix(h2 ^ K0, h3 ^ K1);
-    wymix(a ^ K2, b ^ K3 ^ n)
+    let a = wymix(h0 ^ K4, K5) ^ wymix(h1 ^ K5, K0);
+    let b = wymix(h2 ^ K0, K1) ^ wymix(h3 ^ K1, K2);
+    wymix((a ^ b) ^ n, K3)
 }
 
 #[cfg(test)]
@@ -91,5 +78,17 @@ mod tests {
             let n: usize = n.parse().unwrap();
             assert_eq!(super::fp_words(&s[..n]).to_string(), fp, "{n} words");
         }
+    }
+
+    #[test]
+    fn fp_words_has_no_salt_cancellation_collision() {
+        const K0: u64 = 0x2d358dccaa6c78a5;
+        const K2: u64 = 0x4b33a62ed433d4a3;
+        let a = super::fp_words(&[K0, 1]);
+        let b = super::fp_words(&[K0, 2]);
+        assert_ne!(a, b, "matching K0 in lane 0 must not collapse lane 1");
+        let c = super::fp_words(&[1, K2]);
+        let d = super::fp_words(&[2, K2]);
+        assert_ne!(c, d, "matching K2 in lane 1 must not collapse lane 0");
     }
 }

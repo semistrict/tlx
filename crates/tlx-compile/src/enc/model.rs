@@ -175,7 +175,7 @@ pub struct EncModel {
     /// Generated native code (None if disabled, nothing is native or the
     /// C build failed); built in the background, so it may not be loaded
     /// yet.
-    native: Option<NativeHandle>,
+    pub(super) native: Option<NativeHandle>,
     /// Actions worth running in the IR executor when not native: without
     /// interpreter-fallback nodes (those re-enter the interpreter per node,
     /// without its caches, and can be slower than interpreting the action).
@@ -441,16 +441,8 @@ impl EncModel {
                 _ => None,
             },
         );
-        let standalone_fp_ok: Option<Option<String>> = match &fp {
-            Fingerprint::Words => Some(None),
-            Fingerprint::Symmetry { engine, order, check_tlc_errors: false }
-                if !sem.as_ref().is_some_and(|s| s.state_needs_canonical(&layout)) =>
-            {
-                engine.standalone_fp_c(&base, order, &layout).map(Some)
-            }
-            _ => None,
-        };
-        let standalone_src = if !settings.no_native
+        let standalone_src = if prefer_standalone
+            && !settings.no_native
             && !settings.paranoid
             && settings.inject.is_none()
             && !settings.escape
@@ -460,7 +452,13 @@ impl EncModel {
             && !base.coverage
             && base.can_pipeline_successors()
             && !layout.vars.iter().any(tlx_layout::layout::has_ref)
+            && !sem.as_ref().is_some_and(|s| s.state_needs_canonical(&layout))
         {
+            let standalone_fp_ok: Option<Option<String>> = match &fp {
+                Fingerprint::Words => Some(None),
+                Fingerprint::Symmetry { engine, order, check_tlc_errors: false } => engine.standalone_fp_c(&base, order, &layout).map(Some),
+                _ => None,
+            };
             standalone_fp_ok.and_then(|symmetry_fp_c| {
                 verified.as_ref().ok().and_then(|v| {
                     let spec = crate::cgen::standalone::StandaloneSpec {
@@ -851,6 +849,11 @@ impl Drop for EmitGuard {
 }
 
 impl EncModel {
+    /// Generated standalone C source when this model is eligible for whole-program C execution.
+    pub fn standalone_src(&self) -> Option<&str> {
+        self.standalone_src.as_deref()
+    }
+
     pub(super) fn set_transient_fallback(on: bool) {
         TRANSIENT_FALLBACK.with(|f| f.set(on));
     }

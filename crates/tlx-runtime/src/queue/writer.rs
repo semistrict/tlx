@@ -160,10 +160,11 @@ impl<S> Writer<S> {
         if self.flat_logs.is_empty() {
             self.flat_depth = t.depth;
             if self.flat_logs.capacity() == 0 {
-                self.flat_logs.reserve_exact(BLOCK);
-                self.flat_fps.reserve_exact(BLOCK);
+                let init = BLOCK.min(16);
+                self.flat_logs.reserve(init);
+                self.flat_fps.reserve(init);
                 if w > 0 {
-                    self.flat_words.reserve_exact(BLOCK * w);
+                    self.flat_words.reserve(init * w);
                 }
             }
         }
@@ -178,9 +179,14 @@ impl<S> Writer<S> {
 
     pub(super) fn close_flat(&mut self) {
         if !self.flat_logs.is_empty() {
-            let words = std::mem::take(&mut self.flat_words);
-            let logs = std::mem::take(&mut self.flat_logs);
-            let fps = std::mem::take(&mut self.flat_fps);
+            let mut words = std::mem::take(&mut self.flat_words);
+            let mut logs = std::mem::take(&mut self.flat_logs);
+            let mut fps = std::mem::take(&mut self.flat_fps);
+            if logs.len() * 2 < logs.capacity() {
+                words.shrink_to_fit();
+                logs.shrink_to_fit();
+                fps.shrink_to_fit();
+            }
             let width = self.prev.words.len();
             self.blocks.push(Block::Flat { words, logs, fps, width, depth: self.flat_depth });
         }

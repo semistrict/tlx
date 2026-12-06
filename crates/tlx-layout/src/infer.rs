@@ -786,9 +786,11 @@ pub fn cap_shape_words(s: &Shape, budget: usize) -> Shape {
     }
 }
 
-/// Cap every state variable to `MAX_VAR_WORDS` and the total state layout to
-/// `MAX_LAYOUT_WORDS` by selectively downgrading only oversized sub-shapes to
-/// `Shape::Dyn`. Small/normal layouts are untouched.
+/// Cap every state variable to `MAX_VAR_WORDS` and the total packed state
+/// layout to `MAX_LAYOUT_WORDS` by selectively downgrading only oversized
+/// sub-shapes to `Shape::Dyn`. Small/normal layouts are untouched. (A spec with
+/// more than `MAX_LAYOUT_WORDS` irreducible 1-word variables stops once every
+/// variable is <= 1 word.)
 pub fn cap_layout_words(shapes: &mut [Shape]) {
     for (i, s) in shapes.iter_mut().enumerate() {
         if crate::layout::words(s) > MAX_VAR_WORDS {
@@ -796,7 +798,7 @@ pub fn cap_layout_words(shapes: &mut [Shape]) {
         }
     }
     loop {
-        let total: usize = shapes.iter().map(crate::layout::words).sum();
+        let total = crate::Layout::new(shapes.to_vec()).words;
         if total <= MAX_LAYOUT_WORDS {
             break;
         }

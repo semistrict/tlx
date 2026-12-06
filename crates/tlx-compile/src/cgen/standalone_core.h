@@ -14,6 +14,7 @@
 #define TLX_PLACE_CLAIM_HI 1u
 #define TLX_REHASH_CHUNK_BYTES (2ULL << 20)
 #define TLX_NO_PARENT UINT64_MAX
+#define TLX_LOG_ERR (UINT64_MAX - 1ULL)
 
 #if TLX_WORDS <= 8
 #define TLX_BLOCK_CAP 256u
@@ -251,8 +252,16 @@ typedef struct {
   uint16_t pub_base;
   uint16_t d_max_tag;
   size_t d_inline_max;
-  tlx_overflow ovf;
+  tlx_overflow *ovf;
 } tlx_table;
+
+static inline size_t tlx_hard_at(size_t n) {
+  return (n / 10u) * 9u + ((n % 10u) * 9u + 9u) / 10u;
+}
+
+static inline size_t tlx_high_at(size_t n) {
+  return (n / 4u) * 3u + ((n % 4u) * 3u) / 4u;
+}
 
 static inline uint64_t tlx_norm_fp(uint64_t fp) {
   return fp == 0 ? 1ULL : fp;
@@ -269,12 +278,18 @@ static inline uint64_t tlx_reconstruct_bucket48(const tlx_table *t, size_t cur_l
   return (q << t->line_bits) | (uint64_t)home_line;
 }
 
-static int tlx_table_init(tlx_table *t, size_t n, int use_bitset, size_t maxmem) {
+static int tlx_table_init(tlx_table *t, size_t n, int use_bitset, size_t maxmem, int can_spill,
+                          size_t *alloc_bytes, size_t replace_bytes) {
   memset(t, 0, sizeof(*t));
   if (use_bitset && TLX_DIRECT_BITSET_BITS > 0) {
     size_t nbits = (size_t)1ULL << TLX_DIRECT_BITSET_BITS;
     size_t bytes = (nbits + 7) >> 3;
     if (bytes < 64) bytes = 64;
+    if (alloc_bytes && maxmem != SIZE_MAX && can_spill) {
+      size_t cur = __atomic_load_n(alloc_bytes, __ATOMIC_RELAXED);
+      size_t base = cur >= replace_bytes ? (cur - replace_bytes) : 0;
+      if (bytes > maxmem || base > maxmem - bytes) return 0;
+    }
     t->kind = TLX_FP_BITSET;
     t->n = nbits;
     t->cap = nbits;
@@ -282,22 +297,31 @@ static int tlx_table_init(tlx_table *t, size_t n, int use_bitset, size_t maxmem)
     t->high_at = nbits;
     t->hard_at = nbits;
     t->buf = tlx_mmap_zeroed(bytes, 64, &t->is_mapped);
-    return t->buf != NULL;
+    if (!t->buf) return 0;
+    if (alloc_bytes) __atomic_fetch_add(alloc_bytes, bytes, __ATOMIC_RELAXED);
+    return 1;
   }
   if (n < 1024) n = 1024;
   size_t cap64 = tlx_next_pow2(n);
   size_t bytes64 = cap64 * sizeof(uint64_t);
   if (n < TLX_BUCKET48_MIN_SLOTS || bytes64 <= maxmem / 2) {
+    if (alloc_bytes && maxmem != SIZE_MAX && can_spill) {
+      size_t cur = __atomic_load_n(alloc_bytes, __ATOMIC_RELAXED);
+      size_t base = cur >= replace_bytes ? (cur - replace_bytes) : 0;
+      if (bytes64 > maxmem || base > maxmem - bytes64) return 0;
+    }
     t->kind = TLX_FP_BUCKET64;
     t->n = n;
     t->cap = cap64;
     t->lines = cap64 >> 3;
     t->mask = t->lines - 1;
-    t->high_at = (n * 3) / 4;
-    t->hard_at = (n * 9) / 10;
+    t->high_at = tlx_high_at(n);
+    t->hard_at = tlx_hard_at(n);
     t->buf_bytes = bytes64;
     t->buf = tlx_mmap_zeroed(t->buf_bytes, TLX_REHASH_CHUNK_BYTES, &t->is_mapped);
-    return t->buf != NULL;
+    if (!t->buf) return 0;
+    if (alloc_bytes) __atomic_fetch_add(alloc_bytes, t->buf_bytes, __ATOMIC_RELAXED);
+    return 1;
   }
   uint32_t b = TLX_BUCKET48_MIN_BITS;
   while (b < 34u && ((size_t)1ULL << b) * (size_t)TLX_SLOTS_48 < n) {
@@ -305,14 +329,20 @@ static int tlx_table_init(tlx_table *t, size_t n, int use_bitset, size_t maxmem)
   }
   size_t num_lines = (size_t)1ULL << b;
   size_t cap_slots = num_lines * (size_t)TLX_SLOTS_48;
+  size_t buf_bytes = num_lines * sizeof(tlx_line);
+  if (alloc_bytes && maxmem != SIZE_MAX && can_spill) {
+    size_t cur = __atomic_load_n(alloc_bytes, __ATOMIC_RELAXED);
+    size_t base = cur >= replace_bytes ? (cur - replace_bytes) : 0;
+    if (buf_bytes > maxmem || base > maxmem - buf_bytes) return 0;
+  }
   t->kind = TLX_FP_BUCKET48;
   t->lines = num_lines;
   t->line_bits = b;
   t->mask = num_lines - 1;
   t->cap = cap_slots;
   t->n = cap_slots;
-  t->high_at = (cap_slots * 3) / 4;
-  t->hard_at = (cap_slots * 9) / 10;
+  t->high_at = tlx_high_at(cap_slots);
+  t->hard_at = tlx_hard_at(cap_slots);
   uint32_t q_bits = 64u - b;
   t->q_hi_bits = q_bits > 32u ? (q_bits - 32u) : 0u;
   t->q_hi_mask = t->q_hi_bits == 0u ? 0u : (uint16_t)((1u << t->q_hi_bits) - 1u);
@@ -322,26 +352,36 @@ static int tlx_table_init(tlx_table *t, size_t n, int use_bitset, size_t maxmem)
   t->pub_base = (uint16_t)(t->tag_base << t->q_hi_bits);
   t->d_max_tag = (uint16_t)((1u << (16u - t->q_hi_bits)) - 1u);
   t->d_inline_max = (size_t)(t->d_max_tag - t->tag_base);
-  t->buf_bytes = num_lines * sizeof(tlx_line);
+  t->buf_bytes = buf_bytes;
   t->buf = tlx_mmap_zeroed(t->buf_bytes, TLX_REHASH_CHUNK_BYTES, &t->is_mapped);
   if (!t->buf) return 0;
-  tlx_ovf_init(&t->ovf);
+  t->ovf = (tlx_overflow *)calloc(1, sizeof(tlx_overflow));
+  if (!t->ovf) {
+    tlx_munmap_or_free(t->buf, t->buf_bytes, t->is_mapped);
+    t->buf = NULL;
+    return 0;
+  }
+  tlx_ovf_init(t->ovf);
+  if (alloc_bytes) __atomic_fetch_add(alloc_bytes, t->buf_bytes, __ATOMIC_RELAXED);
   return 1;
 }
 
-static void tlx_table_free(tlx_table *t) {
+static void tlx_table_free(tlx_table *t, size_t *alloc_bytes) {
   if (t->buf) {
     tlx_munmap_or_free(t->buf, t->buf_bytes, t->is_mapped);
+    if (alloc_bytes) __atomic_fetch_sub(alloc_bytes, t->buf_bytes, __ATOMIC_RELAXED);
     t->buf = NULL;
   }
-  if (t->kind == TLX_FP_BUCKET48) {
-    tlx_ovf_free(&t->ovf);
+  if (t->ovf) {
+    tlx_ovf_free(t->ovf);
+    free(t->ovf);
+    t->ovf = NULL;
   }
 }
 
 /* --- Slab-allocated flat frontier blocks & TraceLog --- */
 
-#define TLX_SLAB_BYTES (4ULL << 20)
+#define TLX_SLAB_BYTES (512ULL << 10)
 
 typedef struct tlx_slab {
   struct tlx_slab *next;
@@ -388,7 +428,17 @@ static void tlx_slab_free_all(tlx_slab *s) {
   }
 }
 
-static uint8_t *tlx_slab_alloc(tlx_block_list *l, tlx_slab **free_list, size_t bytes) {
+static inline int tlx_mem_reserve(size_t *alloc_bytes, size_t maxmem, int can_spill, size_t bytes) {
+  size_t now = __atomic_fetch_add(alloc_bytes, bytes, __ATOMIC_RELAXED) + bytes;
+  if (maxmem != SIZE_MAX && can_spill && now > maxmem) {
+    __atomic_fetch_sub(alloc_bytes, bytes, __ATOMIC_RELAXED);
+    return 0;
+  }
+  return 1;
+}
+
+static uint8_t *tlx_slab_alloc(tlx_block_list *l, tlx_slab **free_list, size_t bytes,
+                               size_t *alloc_bytes, size_t maxmem, int can_spill) {
   bytes = (bytes + 63u) & ~(size_t)63u;
   if (l->slabs && l->slabs->used + bytes <= l->slabs->cap) {
     uint8_t *p = l->slabs->data + l->slabs->used;
@@ -402,10 +452,18 @@ static uint8_t *tlx_slab_alloc(tlx_block_list *l, tlx_slab **free_list, size_t b
     s->used = 0;
   } else {
     size_t cap = bytes > TLX_SLAB_BYTES ? bytes : TLX_SLAB_BYTES;
+    if (!tlx_mem_reserve(alloc_bytes, maxmem, can_spill, cap)) return NULL;
     s = (tlx_slab *)malloc(sizeof(tlx_slab));
-    if (!s) return NULL;
+    if (!s) {
+      __atomic_fetch_sub(alloc_bytes, cap, __ATOMIC_RELAXED);
+      return NULL;
+    }
     s->data = (uint8_t *)tlx_mmap_zeroed(cap, 64, &s->is_mapped);
-    if (!s->data) { free(s); return NULL; }
+    if (!s->data) {
+      __atomic_fetch_sub(alloc_bytes, cap, __ATOMIC_RELAXED);
+      free(s);
+      return NULL;
+    }
     s->cap = cap;
     s->used = 0;
   }
@@ -454,7 +512,8 @@ static void tlx_tracelog_free(tlx_tracelog *tl) {
   free(tl->mapped);
 }
 
-static __attribute__((noinline)) tlx_log_entry *tlx_tracelog_grow(tlx_tracelog *tl, size_t c) {
+static __attribute__((noinline)) tlx_log_entry *tlx_tracelog_grow(
+    tlx_tracelog *tl, size_t c, size_t *alloc_bytes, size_t maxmem, int can_spill) {
   if (c >= tl->cap_chunks) {
     size_t nc = tl->cap_chunks ? tl->cap_chunks * 2 : 16;
     tlx_log_entry **arr = (tlx_log_entry **)realloc(tl->chunks, nc * sizeof(tlx_log_entry *));
@@ -469,6 +528,7 @@ static __attribute__((noinline)) tlx_log_entry *tlx_tracelog_grow(tlx_tracelog *
     tl->cap_chunks = nc;
   }
   size_t bytes = (size_t)TLX_TRACE_CHUNK_LEN * sizeof(tlx_log_entry);
+  if (!tlx_mem_reserve(alloc_bytes, maxmem, can_spill, bytes)) return NULL;
   int is_mapped = 0;
   tlx_log_entry *ch = NULL;
   if (tl->n_chunks >= 1) {
@@ -479,19 +539,23 @@ static __attribute__((noinline)) tlx_log_entry *tlx_tracelog_grow(tlx_tracelog *
     ch = (tlx_log_entry *)malloc(bytes);
     is_mapped = 0;
   }
-  if (!ch) return NULL;
+  if (!ch) {
+    __atomic_fetch_sub(alloc_bytes, bytes, __ATOMIC_RELAXED);
+    return NULL;
+  }
   tl->chunks[tl->n_chunks] = ch;
   tl->mapped[tl->n_chunks] = is_mapped;
   tl->n_chunks++;
   return ch;
 }
 
-static inline uint64_t tlx_tracelog_push(tlx_tracelog *tl, uint32_t worker_id, uint64_t parent, uint64_t fp) {
+static inline uint64_t tlx_tracelog_push(tlx_tracelog *tl, size_t *alloc_bytes, size_t maxmem, int can_spill,
+                                         uint32_t worker_id, uint64_t parent, uint64_t fp) {
   size_t idx = tl->len;
   size_t c = idx >> TLX_TRACE_CHUNK_SHIFT;
   size_t off = idx & TLX_TRACE_CHUNK_MASK;
   if (__builtin_expect(c >= tl->n_chunks, 0)) {
-    if (!tlx_tracelog_grow(tl, c)) return TLX_NO_PARENT;
+    if (!tlx_tracelog_grow(tl, c, alloc_bytes, maxmem, can_spill)) return TLX_LOG_ERR;
   }
   tl->chunks[c][off].parent = parent;
   tl->chunks[c][off].fp = fp;
@@ -561,6 +625,7 @@ typedef struct tlx_worker {
   tlx_block_list next_list;
   tlx_slab *free_slabs;
   uint64_t next_count;
+  uint64_t level_expanded;
 
   /* Trace log & outside-constraint invariant cache */
   tlx_tracelog log;
@@ -583,8 +648,10 @@ struct tlx_global {
   int single_threaded;
   int check_deadlock;
   int fp_fixed;
+  int can_spill;
   size_t fp_limit;
   size_t maxmem;
+  __attribute__((aligned(128))) size_t alloc_bytes;
   uint64_t train_states;
   uint64_t train_ms;
   uint64_t start_ns;
@@ -611,6 +678,7 @@ struct tlx_global {
   size_t rehash_next;
   size_t rehash_units;
   size_t rehash_unit_slots;
+  int rehash_failed;
 
   /* Outcome latch */
   pthread_mutex_t outcome_mu;
@@ -626,6 +694,7 @@ struct tlx_global {
   uint64_t cur_level_states;
   int solo_level;
   int all_done;
+  int workers_ready;
   pthread_mutex_t bar_mu;
   pthread_cond_t bar_cv;
   uint32_t bar_arrived;
@@ -687,13 +756,13 @@ static __attribute__((noinline)) uint16_t tlx_help_claim(tlx_global *g, tlx_line
   uint32_t want_lo = (uint32_t)p;
   __atomic_store_n(&ln->lo[pos], want_lo, __ATOMIC_RELAXED);
   uint16_t actual = cur;
-  if (tlx_hi_cas(ln, pos, cur, want_hi, &actual, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+  if (tlx_hi_cas(ln, pos, cur, want_hi, &actual, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     return want_hi;
   }
   return actual;
 }
 
-static void tlx_table_place_exclusive(tlx_table *dst, uint64_t fp) {
+static int tlx_table_place_exclusive(tlx_table *dst, uint64_t fp) {
   if (dst->kind == TLX_FP_BUCKET64) {
     tlx_line64 *lines = (tlx_line64 *)dst->buf;
     size_t mask = dst->mask;
@@ -704,12 +773,12 @@ static void tlx_table_place_exclusive(tlx_table *dst, uint64_t fp) {
         uint64_t zero = 0;
         if (__atomic_load_n(&ln->slots[pos], __ATOMIC_RELAXED) == 0 &&
             __atomic_compare_exchange_n(&ln->slots[pos], &zero, fp, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-          return;
+          return 1;
         }
       }
       cur_line = (cur_line + 1) & mask;
     }
-    return;
+    return 0;
   }
   tlx_line *lines = (tlx_line *)dst->buf;
   size_t mask = dst->mask;
@@ -728,38 +797,44 @@ static void tlx_table_place_exclusive(tlx_table *dst, uint64_t fp) {
           if (d_line < dst->d_inline_max) {
             want = (uint16_t)(((dst->tag_base + (uint16_t)d_line) << dst->q_hi_bits) | q_hi);
           } else {
-            if (!tlx_ovf_push(&dst->ovf, fp, &lo_val)) return;
+            if (!tlx_ovf_push(dst->ovf, fp, &lo_val)) return 0;
             want = (uint16_t)((dst->d_max_tag << dst->q_hi_bits) | q_hi);
           }
           __atomic_store_n(&ln->lo[pos], lo_val, __ATOMIC_RELAXED);
           tlx_hi_cas(ln, pos, TLX_PLACE_CLAIM_HI, want, NULL, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-          return;
+          return 1;
         }
       }
     }
     cur_line = (cur_line + 1) & mask;
   }
+  return 0;
 }
 
-static void tlx_rehash_range(const tlx_table *old_t, tlx_table *new_t, size_t lo, size_t hi) {
+static int tlx_rehash_range(tlx_global *g, const tlx_table *old_t, tlx_table *new_t, size_t lo, size_t hi) {
   if (old_t->kind == TLX_FP_BUCKET64) {
     if (hi > old_t->lines) hi = old_t->lines;
-    if (lo >= hi) return;
+    if (lo >= hi) return 1;
     const tlx_line64 *lines = (const tlx_line64 *)old_t->buf;
     for (size_t l = lo; l < hi; l++) {
+      if (__builtin_expect(__atomic_load_n(&g->rehash_failed, __ATOMIC_RELAXED), 0)) return 0;
       const tlx_line64 *ln = &lines[l];
       for (size_t pos = 0; pos < 8; pos++) {
         uint64_t fp = ln->slots[pos];
-        if (fp != 0) tlx_table_place_exclusive(new_t, fp);
+        if (fp != 0 && !tlx_table_place_exclusive(new_t, fp)) {
+          __atomic_store_n(&g->rehash_failed, 1, __ATOMIC_RELEASE);
+          return 0;
+        }
       }
     }
     tlx_discard_range(old_t->buf, old_t->buf_bytes, old_t->is_mapped, lo * sizeof(tlx_line64), hi * sizeof(tlx_line64));
-    return;
+    return 1;
   }
   if (hi > old_t->lines) hi = old_t->lines;
-  if (lo >= hi) return;
+  if (lo >= hi) return 1;
   const tlx_line *lines = (const tlx_line *)old_t->buf;
   for (size_t l = lo; l < hi; l++) {
+    if (__builtin_expect(__atomic_load_n(&g->rehash_failed, __ATOMIC_RELAXED), 0)) return 0;
     const tlx_line *ln = &lines[l];
     for (size_t pos = 0; pos < TLX_SLOTS_48; pos++) {
       uint16_t h = tlx_hi_get_st(ln, pos);
@@ -768,15 +843,19 @@ static void tlx_rehash_range(const tlx_table *old_t, tlx_table *new_t, size_t lo
       uint16_t tag = h >> old_t->q_hi_bits;
       uint64_t fp;
       if (tag == old_t->d_max_tag) {
-        fp = tlx_ovf_get(&old_t->ovf, lo_val);
+        fp = tlx_ovf_get(old_t->ovf, lo_val);
       } else {
         size_t d_line = (size_t)(tag - old_t->tag_base);
         fp = tlx_reconstruct_bucket48(old_t, l, d_line, h, lo_val);
       }
-      tlx_table_place_exclusive(new_t, fp);
+      if (!tlx_table_place_exclusive(new_t, fp)) {
+        __atomic_store_n(&g->rehash_failed, 1, __ATOMIC_RELEASE);
+        return 0;
+      }
     }
   }
   tlx_discard_range(old_t->buf, old_t->buf_bytes, old_t->is_mapped, lo * sizeof(tlx_line), hi * sizeof(tlx_line));
+  return 1;
 }
 
 static size_t tlx_next_table_size(const tlx_global *g) {
@@ -803,8 +882,16 @@ static size_t tlx_next_table_size(const tlx_global *g) {
 static void tlx_sp_begin_grow_locked(tlx_global *g) {
   size_t old_n = g->table.n;
   size_t next_n = tlx_next_table_size(g);
-  if (next_n <= old_n || !tlx_table_init(&g->next_table, next_n, 0, g->maxmem)) {
+  if (next_n <= old_n) {
     /* Cannot grow further: clear grow_req; hard_at will decide FP_FULL or FALLBACK */
+    __atomic_store_n(&g->grow_req, 0, __ATOMIC_RELEASE);
+    g->sp_phase = 2;
+    g->sp_rehash_done = g->sp_parked;
+    pthread_cond_broadcast(&g->sp_cv);
+    return;
+  }
+  if (!tlx_table_init(&g->next_table, next_n, 0, g->maxmem, g->can_spill, &g->alloc_bytes, g->table.buf_bytes)) {
+    tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
     __atomic_store_n(&g->grow_req, 0, __ATOMIC_RELEASE);
     g->sp_phase = 2;
     g->sp_rehash_done = g->sp_parked;
@@ -817,6 +904,7 @@ static void tlx_sp_begin_grow_locked(tlx_global *g) {
   g->rehash_unit_slots = unit_size;
   g->rehash_units = (total_units + unit_size - 1) / unit_size;
   g->rehash_next = 0;
+  __atomic_store_n(&g->rehash_failed, 0, __ATOMIC_RELAXED);
   g->sp_rehash_done = 0;
   g->sp_participants = g->sp_parked;
   g->sp_phase = 1;
@@ -828,18 +916,30 @@ static __attribute__((noinline)) void tlx_sp_park(tlx_global *g) {
     if (!g->grow_req) return;
     size_t old_n = g->table.n;
     size_t next_n = tlx_next_table_size(g);
-    if (next_n <= old_n || !tlx_table_init(&g->next_table, next_n, 0, g->maxmem)) {
+    if (next_n <= old_n) {
       g->grow_req = 0;
       return;
     }
+    if (!tlx_table_init(&g->next_table, next_n, 0, g->maxmem, g->can_spill, &g->alloc_bytes, g->table.buf_bytes)) {
+      tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+      g->grow_req = 0;
+      return;
+    }
+    g->rehash_failed = 0;
     size_t total = g->table.lines;
     size_t unit = TLX_REHASH_CHUNK_BYTES / 64u;
     for (size_t lo = 0; lo < total; lo += unit) {
-      tlx_rehash_range(&g->table, &g->next_table, lo, lo + unit);
+      if (!tlx_rehash_range(g, &g->table, &g->next_table, lo, lo + unit)) break;
     }
-    tlx_table_free(&g->table);
-    g->table = g->next_table;
-    memset(&g->next_table, 0, sizeof(g->next_table));
+    if (g->rehash_failed) {
+      tlx_table_free(&g->next_table, &g->alloc_bytes);
+      memset(&g->next_table, 0, sizeof(g->next_table));
+      tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+    } else {
+      tlx_table_free(&g->table, &g->alloc_bytes);
+      g->table = g->next_table;
+      memset(&g->next_table, 0, sizeof(g->next_table));
+    }
     g->grow_req = 0;
     return;
   }
@@ -868,14 +968,20 @@ static __attribute__((noinline)) void tlx_sp_park(tlx_global *g) {
       if (u >= g->rehash_units) break;
       size_t lo = u * g->rehash_unit_slots;
       size_t hi = lo + g->rehash_unit_slots;
-      tlx_rehash_range(&g->table, &g->next_table, lo, hi);
+      if (!tlx_rehash_range(g, &g->table, &g->next_table, lo, hi)) break;
     }
     pthread_mutex_lock(&g->sp_mu);
     g->sp_rehash_done++;
     if (g->sp_rehash_done == g->sp_participants) {
-      tlx_table_free(&g->table);
-      g->table = g->next_table;
-      memset(&g->next_table, 0, sizeof(g->next_table));
+      if (__atomic_load_n(&g->rehash_failed, __ATOMIC_ACQUIRE)) {
+        tlx_table_free(&g->next_table, &g->alloc_bytes);
+        memset(&g->next_table, 0, sizeof(g->next_table));
+        tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+      } else {
+        tlx_table_free(&g->table, &g->alloc_bytes);
+        g->table = g->next_table;
+        memset(&g->next_table, 0, sizeof(g->next_table));
+      }
       __atomic_store_n(&g->grow_req, 0, __ATOMIC_RELEASE);
       g->sp_phase = 2;
       pthread_cond_broadcast(&g->sp_cv);
@@ -971,13 +1077,13 @@ static __attribute__((noinline)) int tlx_fp_insert_bucket48_st_slow(
           ln->lo[pos] = q_lo;
         } else {
           uint32_t oi = 0;
-          if (!tlx_ovf_push(&t->ovf, fp, &oi)) return -1;
+          if (!tlx_ovf_push(t->ovf, fp, &oi)) return -1;
           ln->lo[pos] = oi;
         }
         tlx_hi_set_st(ln, pos, want);
         return 1;
       }
-      if (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(&t->ovf, ln->lo[pos]) == fp)) return 0;
+      if (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(t->ovf, ln->lo[pos]) == fp)) return 0;
       m16 &= ~(3u << (pos * 2));
     }
     for (uint32_t pos = 8; pos < TLX_SLOTS_48; pos++) {
@@ -987,13 +1093,13 @@ static __attribute__((noinline)) int tlx_fp_insert_bucket48_st_slow(
           ln->lo[pos] = q_lo;
         } else {
           uint32_t oi = 0;
-          if (!tlx_ovf_push(&t->ovf, fp, &oi)) return -1;
+          if (!tlx_ovf_push(t->ovf, fp, &oi)) return -1;
           ln->lo[pos] = oi;
         }
         tlx_hi_set_st(ln, pos, want);
         return 1;
       }
-      if (x == want && (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(&t->ovf, ln->lo[pos]) == fp))) return 0;
+      if (x == want && (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(t->ovf, ln->lo[pos]) == fp))) return 0;
     }
 #else
     for (uint32_t pos = 0; pos < TLX_SLOTS_48; pos++) {
@@ -1003,13 +1109,13 @@ static __attribute__((noinline)) int tlx_fp_insert_bucket48_st_slow(
           ln->lo[pos] = q_lo;
         } else {
           uint32_t oi = 0;
-          if (!tlx_ovf_push(&t->ovf, fp, &oi)) return -1;
+          if (!tlx_ovf_push(t->ovf, fp, &oi)) return -1;
           ln->lo[pos] = oi;
         }
         tlx_hi_set_st(ln, pos, want);
         return 1;
       }
-      if (x == want && (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(&t->ovf, ln->lo[pos]) == fp))) return 0;
+      if (x == want && (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(t->ovf, ln->lo[pos]) == fp))) return 0;
     }
 #endif
     cur_line = (cur_line + 1) & mask;
@@ -1137,7 +1243,7 @@ static inline int tlx_fp_resolve_mt(tlx_global *g, tlx_table *t, tlx_line *ln, s
   }
   if (cur == want) {
     uint32_t lo = __atomic_load_n(&ln->lo[pos], __ATOMIC_RELAXED);
-    if (is_inline ? (lo == q_lo) : (tlx_ovf_get(&t->ovf, lo) == fp)) return 0;
+    if (is_inline ? (lo == q_lo) : (tlx_ovf_get(t->ovf, lo) == fp)) return 0;
     return 2; /* continue */
   }
   if (cur != TLX_EMPTY_HI) return 2;
@@ -1147,14 +1253,14 @@ static inline int tlx_fp_resolve_mt(tlx_global *g, tlx_table *t, tlx_line *ln, s
   } else if (*has_ovf) {
     lo_val = *ovf_idx;
   } else {
-    if (!tlx_ovf_push(&t->ovf, fp, ovf_idx)) return -1;
+    if (!tlx_ovf_push(t->ovf, fp, ovf_idx)) return -1;
     *has_ovf = 1;
     lo_val = *ovf_idx;
   }
   uint64_t claim = (((uint64_t)want) << 32) | (uint64_t)lo_val;
   __atomic_store_n(&g->claims[cid - 1].val, claim, __ATOMIC_RELEASE);
   uint16_t other = TLX_EMPTY_HI;
-  if (tlx_hi_cas(ln, pos, TLX_EMPTY_HI, cid, &other, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+  if (tlx_hi_cas(ln, pos, TLX_EMPTY_HI, cid, &other, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     __atomic_store_n(&ln->lo[pos], lo_val, __ATOMIC_RELAXED);
     tlx_hi_cas(ln, pos, cid, want, NULL, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     return 1;
@@ -1164,7 +1270,7 @@ static inline int tlx_fp_resolve_mt(tlx_global *g, tlx_table *t, tlx_line *ln, s
   }
   if (other == want) {
     uint32_t lo = __atomic_load_n(&ln->lo[pos], __ATOMIC_RELAXED);
-    if (is_inline ? (lo == q_lo) : (tlx_ovf_get(&t->ovf, lo) == fp)) return 0;
+    if (is_inline ? (lo == q_lo) : (tlx_ovf_get(t->ovf, lo) == fp)) return 0;
   }
   return 2;
 }
@@ -1199,7 +1305,7 @@ static __attribute__((noinline)) int tlx_fp_insert_bucket48_mt_slow(
       uint16_t cur = (uint16_t)(((pos < 4 ? w0 : w1) >> ((pos & 3u) * 16u)));
       if (cur == want) {
         uint32_t lo = __atomic_load_n(&ln->lo[pos], __ATOMIC_RELAXED);
-        if (is_inline ? (lo == q_lo) : (tlx_ovf_get(&t->ovf, lo) == fp)) return 0;
+        if (is_inline ? (lo == q_lo) : (tlx_ovf_get(t->ovf, lo) == fp)) return 0;
       } else if (cur < TLX_CLAIM_LIMIT) {
         int r = tlx_fp_resolve_mt(g, t, ln, pos, cur, want, fp, q_lo, cid, is_inline, &has_ovf, &ovf_idx);
         if (r != 2) return r;
@@ -1211,7 +1317,7 @@ static __attribute__((noinline)) int tlx_fp_insert_bucket48_mt_slow(
       uint16_t cur = (uint16_t)(w2 >> ((pos & 3u) * 16u));
       if (cur == want) {
         uint32_t lo = __atomic_load_n(&ln->lo[pos], __ATOMIC_RELAXED);
-        if (is_inline ? (lo == q_lo) : (tlx_ovf_get(&t->ovf, lo) == fp)) return 0;
+        if (is_inline ? (lo == q_lo) : (tlx_ovf_get(t->ovf, lo) == fp)) return 0;
       } else if (cur < TLX_CLAIM_LIMIT) {
         int r = tlx_fp_resolve_mt(g, t, ln, pos, cur, want, fp, q_lo, cid, is_inline, &has_ovf, &ovf_idx);
         if (r != 2) return r;
@@ -1267,10 +1373,54 @@ static inline int tlx_fp_insert_bucket48_mt(tlx_global *g, tlx_table *t, uint64_
   return tlx_fp_insert_bucket48_mt_slow(g, t, fp, cid, line_idx, q_lo, q_hi);
 }
 
-static __attribute__((noinline)) int tlx_fp_insert_slow(tlx_worker *w, uint64_t fp, int can_park) {
+static __attribute__((noinline)) int tlx_fp_contains(tlx_global *g, tlx_table *t, uint64_t fp) {
+  if (t->kind == TLX_FP_BUCKET64) {
+    tlx_line64 *lines = (tlx_line64 *)t->buf;
+    size_t mask = t->mask;
+    size_t cur_line = (size_t)fp & mask;
+    for (size_t d_line = 0; d_line < t->lines; d_line++) {
+      tlx_line64 *ln = &lines[cur_line];
+      for (size_t pos = 0; pos < 8; pos++) {
+        uint64_t cur = g->single_threaded ? ln->slots[pos] : __atomic_load_n(&ln->slots[pos], __ATOMIC_RELAXED);
+        if (cur == fp) return 1;
+        if (cur == 0) return 0;
+      }
+      cur_line = (cur_line + 1) & mask;
+    }
+    return 0;
+  }
+  tlx_line *lines = (tlx_line *)t->buf;
+  size_t mask = t->mask;
+  size_t cur_line = (size_t)fp & mask;
+  uint64_t q = fp >> t->line_bits;
+  uint32_t q_lo = (uint32_t)q;
+  uint16_t q_hi = (uint16_t)(q >> 32);
+  for (size_t d_line = 0; d_line < t->lines; d_line++) {
+    tlx_line *ln = &lines[cur_line];
+    int is_inline = (d_line < t->d_inline_max);
+    uint16_t want = is_inline ? (uint16_t)(((t->tag_base + (uint16_t)d_line) << t->q_hi_bits) | q_hi)
+                              : (uint16_t)((t->d_max_tag << t->q_hi_bits) | q_hi);
+    for (uint32_t pos = 0; pos < TLX_SLOTS_48; pos++) {
+      uint16_t cur = g->single_threaded ? tlx_hi_get_st(ln, pos) : tlx_hi_load(ln, pos, __ATOMIC_ACQUIRE);
+      if (!g->single_threaded && cur != TLX_EMPTY_HI && cur < TLX_CLAIM_LIMIT) {
+        cur = tlx_help_claim(g, ln, pos);
+      }
+      if (cur == TLX_EMPTY_HI) return 0;
+      if (cur == want) {
+        uint32_t lo = g->single_threaded ? ln->lo[pos] : __atomic_load_n(&ln->lo[pos], __ATOMIC_RELAXED);
+        if (is_inline ? (lo == q_lo) : (tlx_ovf_get(t->ovf, lo) == fp)) return 1;
+      }
+    }
+    cur_line = (cur_line + 1) & mask;
+  }
+  return 0;
+}
+
+static __attribute__((noinline)) int tlx_fp_insert_slow(tlx_worker *w, uint64_t fp, int can_park, int in_init) {
   tlx_global *g = w->g;
   for (;;) {
     if (__atomic_load_n(&g->stop, __ATOMIC_RELAXED)) return -1;
+    if (tlx_fp_contains(g, &g->table, fp)) return 0;
     if (g->table.n < g->fp_limit) {
       __atomic_store_n(&g->grow_req, 1, __ATOMIC_RELEASE);
       if (can_park) {
@@ -1278,6 +1428,7 @@ static __attribute__((noinline)) int tlx_fp_insert_slow(tlx_worker *w, uint64_t 
       } else {
         return -1;
       }
+      if (__atomic_load_n(&g->stop, __ATOMIC_RELAXED)) return -1;
       uint64_t cnt = __atomic_load_n(&g->fp_count, __ATOMIC_RELAXED);
       if (cnt < g->table.hard_at) {
         int r;
@@ -1292,10 +1443,10 @@ static __attribute__((noinline)) int tlx_fp_insert_slow(tlx_worker *w, uint64_t 
       }
       continue;
     }
-    if (g->fp_fixed) {
-      tlx_record_outcome(g, TLX_ST_FP_FULL, 0, 0, TLX_NO_PARENT);
+    if (g->fp_fixed || !g->can_spill) {
+      tlx_record_outcome(g, TLX_ST_FP_FULL, in_init, 0, TLX_NO_PARENT);
     } else {
-      tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+      tlx_record_outcome(g, TLX_ST_FALLBACK, in_init, 0, TLX_NO_PARENT);
     }
     return -1;
   }
@@ -1321,7 +1472,7 @@ static __attribute__((noinline)) void tlx_fp_on_insert_slow(tlx_worker *w) {
 
 /* Insert normalized fp (or raw s[0] for TLX_FP_BITSET).
  * Returns: 1 = new, 0 = dup, -1 = stopped/full. */
-static inline int tlx_fp_insert(tlx_worker *w, uint64_t fp, int can_park) {
+static inline int tlx_fp_insert(tlx_worker *w, uint64_t fp, int can_park, int in_init) {
   tlx_global *g = w->g;
   tlx_table *t = &g->table;
   if (TLX_DIRECT_BITSET_BITS > 0 && t->kind == TLX_FP_BITSET) {
@@ -1344,7 +1495,7 @@ static inline int tlx_fp_insert(tlx_worker *w, uint64_t fp, int can_park) {
   if (__builtin_expect(w->fp_quota == 0, 0)) {
     uint64_t cnt = g->single_threaded ? g->fp_count : __atomic_load_n(&g->fp_count, __ATOMIC_RELAXED);
     if (__builtin_expect(cnt >= t->hard_at, 0)) {
-      int r = tlx_fp_insert_slow(w, nfp, can_park);
+      int r = tlx_fp_insert_slow(w, nfp, can_park, in_init);
       if (r == 1) {
         tlx_stat_inc(&w->distinct_added);
         if (g->single_threaded) g->fp_count++;
@@ -1370,7 +1521,7 @@ static inline int tlx_fp_insert(tlx_worker *w, uint64_t fp, int can_park) {
   }
   if (__builtin_expect(r < 0, 0)) {
     w->fp_quota = 0;
-    r = tlx_fp_insert_slow(w, nfp, can_park);
+    r = tlx_fp_insert_slow(w, nfp, can_park, in_init);
   }
   if (r == 1) {
     tlx_stat_inc(&w->distinct_added);
@@ -1406,15 +1557,18 @@ static __attribute__((noinline)) int tlx_worker_flush_out(tlx_worker *w) {
 }
 
 static __attribute__((noinline)) int tlx_worker_open_out(tlx_worker *w) {
+  tlx_global *g = w->g;
   size_t wbytes = (size_t)TLX_BLOCK_CAP * (size_t)TLX_WORDS * sizeof(uint64_t);
   size_t lbytes = (size_t)TLX_BLOCK_CAP * sizeof(uint64_t);
   if (TLX_WORDS > 0) {
-    w->out_words = (uint64_t *)tlx_slab_alloc(&w->next_list, &w->free_slabs, wbytes);
+    w->out_words = (uint64_t *)tlx_slab_alloc(&w->next_list, &w->free_slabs, wbytes,
+                                              &g->alloc_bytes, g->maxmem, g->can_spill);
     if (!w->out_words) return 0;
   } else {
     w->out_words = NULL;
   }
-  w->out_logs = (uint64_t *)tlx_slab_alloc(&w->next_list, &w->free_slabs, lbytes);
+  w->out_logs = (uint64_t *)tlx_slab_alloc(&w->next_list, &w->free_slabs, lbytes,
+                                           &g->alloc_bytes, g->maxmem, g->can_spill);
   if (!w->out_logs) return 0;
   w->out_len = 0;
   return 1;
@@ -1486,7 +1640,7 @@ static inline int tlx_ring_pop_one(tlx_worker *w) {
   int is_new = 1;
   uint64_t real_fp = sl->fp;
   if (sl->in_model) {
-    int ins = tlx_fp_insert(w, sl->fp, 1);
+    int ins = tlx_fp_insert(w, sl->fp, 1, 0);
     if (__builtin_expect(ins < 0, 0)) {
       w->local_status = -1;
       return 0;
@@ -1510,7 +1664,13 @@ static inline int tlx_ring_pop_one(tlx_worker *w) {
   uint64_t child_log = TLX_NO_PARENT;
   uint32_t p = sl->parent_idx;
   if (is_new) {
-    child_log = tlx_tracelog_push(&w->log, w->me, sl->parent_log, real_fp);
+    tlx_global *g = w->g;
+    child_log = tlx_tracelog_push(&w->log, &g->alloc_bytes, g->maxmem, g->can_spill, w->me, sl->parent_log, real_fp);
+    if (__builtin_expect(child_log == TLX_LOG_ERR, 0)) {
+      tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+      w->local_status = -1;
+      return 0;
+    }
     if (sl->in_model) {
       w->parent_new[p]++;
       uint32_t nd = w->cur_depth + 1;
@@ -1549,7 +1709,13 @@ static inline int tlx_ring_pop_one(tlx_worker *w) {
           if (TLX_DIRECT_BITSET_BITS > 0 && w->g->table.kind == TLX_FP_BITSET) {
             real_fp = tlx_state_fp(sl->words);
           }
-          child_log = tlx_tracelog_push(&w->log, w->me, sl->parent_log, real_fp);
+          tlx_global *g = w->g;
+          child_log = tlx_tracelog_push(&w->log, &g->alloc_bytes, g->maxmem, g->can_spill, w->me, sl->parent_log, real_fp);
+          if (__builtin_expect(child_log == TLX_LOG_ERR, 0)) {
+            tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+            w->local_status = -1;
+            return 0;
+          }
         }
         return tlx_latch_or_stop(w, TLX_ST_APROP_VIOLATED, aidx, child_log, p);
       }
@@ -1657,8 +1823,16 @@ static inline void tlx_emit_stutter_direct(tlx_worker *w) {
 static inline int tlx_init_emit(tlx_worker *w, const uint64_t *s1) {
   if (w->init_len == w->init_cap) {
     size_t nc = w->init_cap ? w->init_cap * 2 : 64;
-    uint64_t *nb = (uint64_t *)realloc(w->init_buf, nc * TLX_WORD_STORAGE * sizeof(uint64_t));
-    if (!nb) return 1;
+    size_t elem_bytes = (size_t)TLX_WORD_STORAGE * sizeof(uint64_t);
+    if (nc > SIZE_MAX / elem_bytes) return 1;
+    size_t delta = (nc - w->init_cap) * elem_bytes;
+    tlx_global *g = w->g;
+    if (!tlx_mem_reserve(&g->alloc_bytes, g->maxmem, g->can_spill, delta)) return 1;
+    uint64_t *nb = (uint64_t *)realloc(w->init_buf, nc * elem_bytes);
+    if (!nb) {
+      __atomic_fetch_sub(&g->alloc_bytes, delta, __ATOMIC_RELAXED);
+      return 1;
+    }
     w->init_buf = nb;
     w->init_cap = nc;
   }

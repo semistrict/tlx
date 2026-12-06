@@ -18,6 +18,134 @@ const CANCEL_POLL: Duration = Duration::from_millis(20);
 /// How long a killed compiler group may take to be reaped.
 const CANCEL_REAP: Duration = Duration::from_millis(500);
 
+/// Hard wall-clock deadline for a single PGO training pass.
+const PGO_TRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Active managed child process groups (standalone C executions and PGO
+/// training runs) so signal-triggered shutdown can terminate them cleanly.
+static ACTIVE_CHILDREN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// A child process running in its own process group with `SIGINT`/`SIGTERM`
+/// unblocked and registered for signal-shutdown cleanup. Dropping the handle
+/// before the child exits terminates its process group and reaps it.
+pub struct ManagedChild {
+    child: Option<Child>,
+    pgid: i32,
+}
+
+impl ManagedChild {
+    /// Take the child's piped stdout, if configured.
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    /// Wait for the child to exit and unregister its process group.
+    pub fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let res = self.child.take().expect("managed child already waited").wait();
+        unregister_child(self.pgid);
+        res
+    }
+
+    /// Non-blocking check for exit; unregisters on completion.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let res = child.try_wait()?;
+        if res.is_some() {
+            self.child = None;
+            unregister_child(self.pgid);
+        }
+        Ok(res)
+    }
+
+    /// Kill the child's process group immediately and reap it.
+    pub fn kill_and_wait(mut self) {
+        self.kill_inner();
+    }
+
+    fn kill_inner(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if self.pgid > 1 {
+                // SAFETY: `spawn_managed_child` used `process_group(0)`, so
+                // `-pgid` addresses only this child's process group. The
+                // leader is unreaped until `wait` below, so the PGID cannot
+                // be reused meanwhile.
+                unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            unregister_child(self.pgid);
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_inner();
+    }
+}
+
+fn unregister_child(pgid: i32) {
+    if pgid <= 1 {
+        return;
+    }
+    if let Ok(mut guard) = ACTIVE_CHILDREN.lock() {
+        if let Some(pos) = guard.iter().position(|&p| p == pgid) {
+            guard.swap_remove(pos);
+        }
+    }
+}
+
+/// Spawn `cmd` in its own process group with `SIGINT`/`SIGTERM` unblocked (so
+/// it does not inherit `tlx`'s blocked signal mask) and `PR_SET_PDEATHSIG` on
+/// Linux, registered for cleanup if `tlx` terminates via signal.
+pub fn spawn_managed_child(cmd: &mut Command) -> std::io::Result<ManagedChild> {
+    cmd.process_group(0);
+    // SAFETY: the `pre_exec` closure calls only async-signal-safe POSIX/Linux
+    // libc routines (`sigemptyset`, `sigaddset`, `sigprocmask`, `prctl`) with
+    // stack-allocated values and does not touch Rust heap or locks.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            #[cfg(target_os = "linux")]
+            {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+    if pgid > 1 {
+        if let Ok(mut guard) = ACTIVE_CHILDREN.lock() {
+            guard.push(pgid);
+        }
+    }
+    Ok(ManagedChild { child: Some(child), pgid })
+}
+
+/// Terminate every live managed child process group. Called by `tlx`'s signal
+/// shutdown thread before `_exit`.
+pub fn terminate_active_children() {
+    let pgids: Vec<i32> = match ACTIVE_CHILDREN.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => return,
+    };
+    for pgid in pgids {
+        if pgid > 1 {
+            // SAFETY: each registered `pgid` was created with `process_group(0)`
+            // and has not been reaped yet (removed before reap), so `-pgid`
+            // targets only that child's process group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+}
+
 /// The compiler flags of a sanitized build (`BuildOptions::debug`): generated
 /// C compiled at a debug-friendly optimization level with the address and
 /// undefined-behavior sanitizers. Part of the cache key (`cache_slot`), so a
@@ -127,11 +255,119 @@ fn dylib_ext() -> &'static str {
     }
 }
 
+/// Host CPU microarchitecture/ISA fingerprint for `-march=native` / `-mcpu=native`
+/// builds so binaries compiled for one CPU never collide in a shared `TLX_CACHE`
+/// with another host. Computed once per process without invoking `cc`.
+fn host_cpu_fingerprint() -> u64 {
+    static FP: OnceLock<u64> = OnceLock::new();
+    *FP.get_or_init(|| {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(std::env::consts::OS.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(std::env::consts::ARCH.as_bytes());
+        buf.push(0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut bits: u64 = 0;
+            let flags = [
+                std::arch::is_x86_feature_detected!("sse4.2"),
+                std::arch::is_x86_feature_detected!("popcnt"),
+                std::arch::is_x86_feature_detected!("aes"),
+                std::arch::is_x86_feature_detected!("pclmulqdq"),
+                std::arch::is_x86_feature_detected!("avx"),
+                std::arch::is_x86_feature_detected!("avx2"),
+                std::arch::is_x86_feature_detected!("bmi1"),
+                std::arch::is_x86_feature_detected!("bmi2"),
+                std::arch::is_x86_feature_detected!("fma"),
+                std::arch::is_x86_feature_detected!("lzcnt"),
+                std::arch::is_x86_feature_detected!("adx"),
+                std::arch::is_x86_feature_detected!("sha"),
+                std::arch::is_x86_feature_detected!("avx512f"),
+                std::arch::is_x86_feature_detected!("avx512vl"),
+                std::arch::is_x86_feature_detected!("avx512bw"),
+                std::arch::is_x86_feature_detected!("avx512dq"),
+                std::arch::is_x86_feature_detected!("avx512vbmi"),
+                std::arch::is_x86_feature_detected!("avx512vnni"),
+                std::arch::is_x86_feature_detected!("vpclmulqdq"),
+            ];
+            for (i, &on) in flags.iter().enumerate() {
+                if on {
+                    bits |= 1u64 << i;
+                }
+            }
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut bits: u64 = 0;
+            let flags = [
+                std::arch::is_aarch64_feature_detected!("neon"),
+                std::arch::is_aarch64_feature_detected!("crc"),
+                std::arch::is_aarch64_feature_detected!("lse"),
+                std::arch::is_aarch64_feature_detected!("dotprod"),
+                std::arch::is_aarch64_feature_detected!("rdm"),
+                std::arch::is_aarch64_feature_detected!("aes"),
+                std::arch::is_aarch64_feature_detected!("sha2"),
+                std::arch::is_aarch64_feature_detected!("sha3"),
+                std::arch::is_aarch64_feature_detected!("bf16"),
+                std::arch::is_aarch64_feature_detected!("i8mm"),
+                std::arch::is_aarch64_feature_detected!("sve"),
+                std::arch::is_aarch64_feature_detected!("sve2"),
+                std::arch::is_aarch64_feature_detected!("rcpc"),
+                std::arch::is_aarch64_feature_detected!("rcpc2"),
+                std::arch::is_aarch64_feature_detected!("fcma"),
+                std::arch::is_aarch64_feature_detected!("dpb"),
+                std::arch::is_aarch64_feature_detected!("dpb2"),
+            ];
+            for (i, &on) in flags.iter().enumerate() {
+                if on {
+                    bits |= 1u64 << i;
+                }
+            }
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        // On Linux, include the first CPU stanza from /proc/cpuinfo (vendor,
+        // family, model, stepping, and ISA flags) to distinguish CPUs with
+        // identical high-level feature masks.
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            for line in info.lines() {
+                if line.trim().is_empty() {
+                    break;
+                }
+                if line.starts_with("vendor_id")
+                    || line.starts_with("cpu family")
+                    || line.starts_with("model")
+                    || line.starts_with("stepping")
+                    || line.starts_with("flags")
+                    || line.starts_with("CPU implementer")
+                    || line.starts_with("CPU architecture")
+                    || line.starts_with("CPU variant")
+                    || line.starts_with("CPU part")
+                    || line.starts_with("Features")
+                {
+                    buf.extend_from_slice(line.as_bytes());
+                    buf.push(b'\n');
+                }
+            }
+        }
+        content_hash(&[&buf])
+    })
+}
+
+fn target_fingerprint(_cc: &str, flags: &str) -> u64 {
+    if flags.contains("native") {
+        host_cpu_fingerprint()
+    } else {
+        0
+    }
+}
+
 /// Where the build of `source` with `opts` is cached: (directory, library
 /// path, compiler flags).
 fn cache_slot<'a>(source: &str, opts: &'a BuildOptions) -> (PathBuf, PathBuf, &'a str) {
     let flags = if opts.debug { SANITIZER_CFLAGS } else { opts.opt.as_str() };
-    let key = content_hash(&[source.as_bytes(), crate::ABI_HEADER.as_bytes(), opts.cc.as_bytes(), flags.as_bytes()]);
+    let target = target_fingerprint(&opts.cc, flags).to_le_bytes();
+    let key = content_hash(&[source.as_bytes(), crate::ABI_HEADER.as_bytes(), opts.cc.as_bytes(), flags.as_bytes(), &target]);
     let dir = opts.cache_dir.join(format!("{key:016x}"));
     let lib = dir.join(format!("model.{}", dylib_ext()));
     (dir, lib, flags)
@@ -247,7 +483,8 @@ pub fn build(source: &str, opts: &BuildOptions) -> Result<PathBuf, String> {
 
 fn exe_cache_slot<'a>(source: &str, opts: &'a BuildOptions, tag: &str) -> (PathBuf, PathBuf, &'a str) {
     let flags = if opts.debug { SANITIZER_CFLAGS } else { opts.opt.as_str() };
-    let key = content_hash(&[b"tlx-exe-v1", tag.as_bytes(), source.as_bytes(), opts.cc.as_bytes(), flags.as_bytes()]);
+    let target = target_fingerprint(&opts.cc, flags).to_le_bytes();
+    let key = content_hash(&[b"tlx-exe-v1", tag.as_bytes(), source.as_bytes(), opts.cc.as_bytes(), flags.as_bytes(), &target]);
     let dir = opts.cache_dir.join(format!("{key:016x}"));
     let exe = dir.join("model");
     (dir, exe, flags)
@@ -317,6 +554,43 @@ fn run_cc(cc: &str, args: &[String], log_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn run_pgo_train(exe: &Path, train_args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(train_args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = spawn_managed_child(&mut cmd).map_err(|e| format!("PGO training failed: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return Err("PGO training failed".into());
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                if start.elapsed() >= PGO_TRAIN_TIMEOUT {
+                    child.kill_and_wait();
+                    return Err("PGO training timed out".into());
+                }
+                std::thread::sleep(CANCEL_POLL);
+            }
+            Err(e) => {
+                child.kill_and_wait();
+                return Err(format!("PGO training failed: {e}"));
+            }
+        }
+    }
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn build_exe_inner(source: &str, opts: &BuildOptions, pgo_train_args: Option<&[String]>) -> Result<PathBuf, String> {
     let tag = if pgo_train_args.is_some() { "pgo" } else { "std" };
     let (dir, exe, flags) = exe_cache_slot(source, opts, tag);
@@ -343,6 +617,7 @@ fn build_exe_inner(source: &str, opts: &BuildOptions, pgo_train_args: Option<&[S
     let stem = format!("model.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
     let c_path = dir.join(format!("{stem}.c"));
     std::fs::write(&c_path, source).map_err(|e| e.to_string())?;
+    let mut c_guard = RemoveOnDrop(Some(c_path.clone()));
     let tmp = dir.join(format!("{stem}.exe"));
     let log = dir.join(format!("{stem}.log"));
 
@@ -366,14 +641,8 @@ fn build_exe_inner(source: &str, opts: &BuildOptions, pgo_train_args: Option<&[S
             a1.push(inst_exe.to_string_lossy().into_owned());
             a1.push(c_path.to_string_lossy().into_owned());
             let r = run_cc(&opts.cc, &a1, &log).and_then(|()| {
-                let st = Command::new(&inst_exe)
-                    .args(train_args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| format!("PGO training failed: {e}"))?;
-                if !st.success() || !profraw.exists() {
+                run_pgo_train(&inst_exe, train_args)?;
+                if !profraw.exists() {
                     return Err("PGO training did not produce profile".into());
                 }
                 let mut m = Command::new(&profdata_bin);
@@ -412,16 +681,7 @@ fn build_exe_inner(source: &str, opts: &BuildOptions, pgo_train_args: Option<&[S
             a1.push(tmp.to_string_lossy().into_owned());
             a1.push(c_path.to_string_lossy().into_owned());
             let r = run_cc(&opts.cc, &a1, &log).and_then(|()| {
-                let st = Command::new(&tmp)
-                    .args(train_args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| format!("PGO training failed: {e}"))?;
-                if !st.success() {
-                    return Err("PGO training failed".into());
-                }
+                run_pgo_train(&tmp, train_args)?;
                 let mut a2 = base_args();
                 a2.push(format!("-fprofile-use={}", pgo_dir.display()));
                 a2.push("-fprofile-correction".into());
@@ -446,11 +706,11 @@ fn build_exe_inner(source: &str, opts: &BuildOptions, pgo_train_args: Option<&[S
 
     if let Err(e) = build_res {
         let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&c_path);
         return Err(e);
     }
     std::fs::rename(&tmp, &exe).map_err(|e| e.to_string())?;
     let _ = std::fs::rename(&c_path, dir.join("model.c"));
+    c_guard.0 = None;
     prune(opts, &dir);
     Ok(exe)
 }

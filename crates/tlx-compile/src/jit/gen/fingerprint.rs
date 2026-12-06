@@ -25,100 +25,97 @@ pub(in crate::jit) fn fp_words_ir(b: &mut FunctionBuilder, s: Value, n: usize) -
         b.ins().bxor(x, c)
     }
 
+    fn wymix_k(b: &mut FunctionBuilder, x: Value, k: i64) -> Value {
+        let y = b.ins().iconst(I64, k);
+        wymix(b, x, y)
+    }
+
     let load = |b: &mut FunctionBuilder, i: usize| b.ins().load(I64, MemFlags::trusted(), s, (i * 8) as i32);
-    let mix_pair = |b: &mut FunctionBuilder, i: usize, k: i64, h: Value| {
-        let w0 = load(b, i);
-        let a = xor_k(b, w0, k);
-        let w1 = load(b, i + 1);
-        let bv = b.ins().bxor(w1, h);
-        wymix(b, a, bv)
+    let mix_word = |b: &mut FunctionBuilder, i: usize, salt: i64, mul: i64| {
+        let w = load(b, i);
+        let x = xor_k(b, w, salt);
+        wymix_k(b, x, mul)
     };
     let n64 = n as i64;
     let mut h0 = b.ins().iconst(I64, K4 ^ n64);
     if n <= 4 {
-        if n == 4 {
-            let w0 = load(b, 0);
-            let a0 = xor_k(b, w0, K0);
-            let w1 = load(b, 1);
-            let a1 = xor_k(b, w1, K1);
-            let a = wymix(b, a0, a1);
-            let w2 = load(b, 2);
-            let b0 = xor_k(b, w2, K2);
-            let w3 = load(b, 3);
-            let b1 = xor_k(b, w3, K3);
-            let bv = wymix(b, b0, b1);
-            let x = b.ins().bxor(a, h0);
-            let y = xor_k(b, bv, K5);
-            return wymix(b, x, y);
-        }
-        let (a, bv) = match n {
-            0 => (b.ins().iconst(I64, K0), b.ins().iconst(I64, K1)),
-            1 => {
-                let w0 = load(b, 0);
-                (xor_k(b, w0, K0), b.ins().iconst(I64, K1 ^ (K4 ^ n64)))
-            }
+        let m = match n {
+            0 => b.ins().iconst(I64, K0),
+            1 => mix_word(b, 0, K0, K1),
             2 => {
-                let w0 = load(b, 0);
-                let a = xor_k(b, w0, K0);
-                let w1 = load(b, 1);
-                let bv = xor_k(b, w1, K1);
-                (a, bv)
+                let m0 = mix_word(b, 0, K0, K1);
+                let m1 = mix_word(b, 1, K2, K3);
+                b.ins().bxor(m0, m1)
             }
             3 => {
-                let w0 = load(b, 0);
-                let t0 = xor_k(b, w0, K0);
-                let w1 = load(b, 1);
-                let t1 = xor_k(b, w1, K1);
-                let t = wymix(b, t0, t1);
-                let w2 = load(b, 2);
-                let a = xor_k(b, w2, K2);
-                let bv = xor_k(b, t, K3);
-                (a, bv)
+                let m0 = mix_word(b, 0, K0, K1);
+                let m1 = mix_word(b, 1, K2, K3);
+                let m2 = mix_word(b, 2, K4, K5);
+                let t = b.ins().bxor(m0, m1);
+                b.ins().bxor(t, m2)
+            }
+            4 => {
+                let m0 = mix_word(b, 0, K0, K1);
+                let m1 = mix_word(b, 1, K2, K3);
+                let m2 = mix_word(b, 2, K4, K5);
+                let m3 = mix_word(b, 3, K1, K2);
+                let t0 = b.ins().bxor(m0, m1);
+                let t1 = b.ins().bxor(m2, m3);
+                b.ins().bxor(t0, t1)
             }
             _ => unreachable!(),
         };
-        let m = wymix(b, a, bv);
         let x = b.ins().bxor(m, h0);
-        let y = b.ins().iconst(I64, K5 ^ n64);
-        return wymix(b, x, y);
+        return wymix_k(b, x, K5 ^ n64);
     }
 
     let mut h1 = b.ins().iconst(I64, K5 ^ n64);
     let mut h2 = b.ins().iconst(I64, K0 ^ n64);
     let mut h3 = b.ins().iconst(I64, K1 ^ n64);
     let mut i = 0;
-    while i + 8 <= n {
-        h0 = mix_pair(b, i, K0, h0);
-        h1 = mix_pair(b, i + 2, K1, h1);
-        h2 = mix_pair(b, i + 4, K2, h2);
-        h3 = mix_pair(b, i + 6, K3, h3);
-        i += 8;
-    }
-    if i + 2 <= n {
-        h0 = mix_pair(b, i, K0, h0);
-        i += 2;
-    }
-    if i + 2 <= n {
-        h1 = mix_pair(b, i, K1, h1);
-        i += 2;
-    }
-    if i + 2 <= n {
-        h2 = mix_pair(b, i, K2, h2);
-        i += 2;
+    while i + 4 <= n {
+        let w0 = load(b, i);
+        let x0 = b.ins().bxor(w0, h0);
+        h0 = wymix_k(b, x0, K0);
+        let w1 = load(b, i + 1);
+        let x1 = b.ins().bxor(w1, h1);
+        h1 = wymix_k(b, x1, K1);
+        let w2 = load(b, i + 2);
+        let x2 = b.ins().bxor(w2, h2);
+        h2 = wymix_k(b, x2, K2);
+        let w3 = load(b, i + 3);
+        let x3 = b.ins().bxor(w3, h3);
+        h3 = wymix_k(b, x3, K3);
+        i += 4;
     }
     if i < n {
-        let w = load(b, i);
-        let a3 = xor_k(b, w, K3);
-        let b3 = xor_k(b, h3, K4);
-        h3 = wymix(b, a3, b3);
+        let w0 = load(b, i);
+        let x0 = b.ins().bxor(w0, h0);
+        h0 = wymix_k(b, x0, K0);
+        i += 1;
     }
-    let x0 = xor_k(b, h0, K4);
-    let x1 = xor_k(b, h1, K5);
-    let a = wymix(b, x0, x1);
-    let y0 = xor_k(b, h2, K0);
-    let y1 = xor_k(b, h3, K1);
-    let bv = wymix(b, y0, y1);
-    let x = xor_k(b, a, K2);
-    let y = xor_k(b, bv, K3 ^ n64);
-    wymix(b, x, y)
+    if i < n {
+        let w1 = load(b, i);
+        let x1 = b.ins().bxor(w1, h1);
+        h1 = wymix_k(b, x1, K1);
+        i += 1;
+    }
+    if i < n {
+        let w2 = load(b, i);
+        let x2 = b.ins().bxor(w2, h2);
+        h2 = wymix_k(b, x2, K2);
+    }
+    let t0 = xor_k(b, h0, K4);
+    let a0 = wymix_k(b, t0, K5);
+    let t1 = xor_k(b, h1, K5);
+    let a1 = wymix_k(b, t1, K0);
+    let a = b.ins().bxor(a0, a1);
+    let t2 = xor_k(b, h2, K0);
+    let b0 = wymix_k(b, t2, K1);
+    let t3 = xor_k(b, h3, K1);
+    let b1 = wymix_k(b, t3, K2);
+    let bv = b.ins().bxor(b0, b1);
+    let ab = b.ins().bxor(a, bv);
+    let x = xor_k(b, ab, n64);
+    wymix_k(b, x, K3)
 }

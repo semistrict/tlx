@@ -137,7 +137,7 @@ static inline uint64_t tlx_wymix(uint64_t a, uint64_t b) {
   return lo ^ hi;
 #endif
 }
-/* 4-lane 128-bit folded-multiply hash (2 words per multiply). */
+/* 4-lane 128-bit folded-multiply hash (fixed odd multipliers, zero-factor safe). */
 static inline uint64_t tlx_fp_words(const uint64_t *s, uint32_t n) {
   const uint64_t k0 = 0x2d358dccaa6c78a5ULL;
   const uint64_t k1 = 0x8bb84b93962eacc9ULL;
@@ -147,40 +147,36 @@ static inline uint64_t tlx_fp_words(const uint64_t *s, uint32_t n) {
   const uint64_t k5 = 0xe7037ed1a0b428dbULL;
   uint64_t h0 = k4 ^ (uint64_t)n;
   if (n <= 4) {
-    if (n == 4) {
-      uint64_t a = tlx_wymix(s[0] ^ k0, s[1] ^ k1);
-      uint64_t b = tlx_wymix(s[2] ^ k2, s[3] ^ k3);
-      return tlx_wymix(a ^ h0, b ^ k5);
-    }
-    uint64_t a, b;
+    uint64_t m;
     if (n == 0) {
-      a = k0; b = k1;
+      m = k0;
     } else if (n == 1) {
-      a = s[0] ^ k0; b = k1 ^ h0;
+      m = tlx_wymix(s[0] ^ k0, k1);
     } else if (n == 2) {
-      a = s[0] ^ k0; b = s[1] ^ k1;
+      m = tlx_wymix(s[0] ^ k0, k1) ^ tlx_wymix(s[1] ^ k2, k3);
+    } else if (n == 3) {
+      m = tlx_wymix(s[0] ^ k0, k1) ^ tlx_wymix(s[1] ^ k2, k3) ^ tlx_wymix(s[2] ^ k4, k5);
     } else {
-      uint64_t t = tlx_wymix(s[0] ^ k0, s[1] ^ k1);
-      a = s[2] ^ k2; b = t ^ k3;
+      m = tlx_wymix(s[0] ^ k0, k1) ^ tlx_wymix(s[1] ^ k2, k3)
+        ^ tlx_wymix(s[2] ^ k4, k5) ^ tlx_wymix(s[3] ^ k1, k2);
     }
-    return tlx_wymix(tlx_wymix(a, b) ^ h0, k5 ^ (uint64_t)n);
+    return tlx_wymix(m ^ h0, k5 ^ (uint64_t)n);
   }
   uint64_t h1 = k5 ^ (uint64_t)n;
   uint64_t h2 = k0 ^ (uint64_t)n;
   uint64_t h3 = k1 ^ (uint64_t)n;
   uint32_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    h0 = tlx_wymix(s[i + 0] ^ k0, s[i + 1] ^ h0);
-    h1 = tlx_wymix(s[i + 2] ^ k1, s[i + 3] ^ h1);
-    h2 = tlx_wymix(s[i + 4] ^ k2, s[i + 5] ^ h2);
-    h3 = tlx_wymix(s[i + 6] ^ k3, s[i + 7] ^ h3);
+  for (; i + 4 <= n; i += 4) {
+    h0 = tlx_wymix(s[i + 0] ^ h0, k0);
+    h1 = tlx_wymix(s[i + 1] ^ h1, k1);
+    h2 = tlx_wymix(s[i + 2] ^ h2, k2);
+    h3 = tlx_wymix(s[i + 3] ^ h3, k3);
   }
-  if (i + 2 <= n) { h0 = tlx_wymix(s[i + 0] ^ k0, s[i + 1] ^ h0); i += 2; }
-  if (i + 2 <= n) { h1 = tlx_wymix(s[i + 0] ^ k1, s[i + 1] ^ h1); i += 2; }
-  if (i + 2 <= n) { h2 = tlx_wymix(s[i + 0] ^ k2, s[i + 1] ^ h2); i += 2; }
-  if (i < n)      { h3 = tlx_wymix(s[i] ^ k3, h3 ^ k4); }
-  uint64_t a = tlx_wymix(h0 ^ k4, h1 ^ k5);
-  uint64_t b = tlx_wymix(h2 ^ k0, h3 ^ k1);
-  return tlx_wymix(a ^ k2, b ^ k3 ^ (uint64_t)n);
+  if (i < n) { h0 = tlx_wymix(s[i++] ^ h0, k0); }
+  if (i < n) { h1 = tlx_wymix(s[i++] ^ h1, k1); }
+  if (i < n) { h2 = tlx_wymix(s[i++] ^ h2, k2); }
+  uint64_t a = tlx_wymix(h0 ^ k4, k5) ^ tlx_wymix(h1 ^ k5, k0);
+  uint64_t b = tlx_wymix(h2 ^ k0, k1) ^ tlx_wymix(h3 ^ k1, k2);
+  return tlx_wymix((a ^ b) ^ (uint64_t)n, k3);
 }
 #endif

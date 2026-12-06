@@ -11,10 +11,13 @@ use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
 use tlx_runtime::{explore, Options, Outcome};
 use tlx_testkit::spec::load;
 
-fn compare_with_interp(src: &str, cfg: &str, opts: Options) {
+fn compare_with_interp_expect(src: &str, cfg: &str, opts: Options, expect_standalone: bool) -> tlx_compile::enc::EncModel {
     let base = Arc::new(load(src, cfg));
     let want = explore(base.as_ref(), &opts);
-    let (_m, got) = check(base.clone(), &opts, 4).expect("compiled check");
+    let (m, got) = check(base.clone(), &opts, 4).expect("compiled check");
+    if expect_standalone {
+        assert!(m.standalone_src().is_some(), "expected standalone C source to be generated");
+    }
     assert_eq!(got.outcome, want.outcome, "outcome mismatch");
     assert_eq!(got.stats.distinct, want.stats.distinct, "distinct mismatch");
     assert_eq!(got.stats.depth, want.stats.depth, "depth mismatch");
@@ -22,12 +25,38 @@ fn compare_with_interp(src: &str, cfg: &str, opts: Options) {
         assert_eq!(got.stats.generated, want.stats.generated, "generated mismatch");
         assert_eq!(got.stats.init_generated, want.stats.init_generated, "init_generated mismatch");
         assert_eq!(got.stats.init_distinct, want.stats.init_distinct, "init_distinct mismatch");
+        assert_eq!(got.stats.left, want.stats.left, "left mismatch");
     }
     assert_eq!(got.trace.len(), want.trace.len(), "trace length mismatch");
+    m
+}
+
+fn compare_with_interp(src: &str, cfg: &str, opts: Options) -> tlx_compile::enc::EncModel {
+    compare_with_interp_expect(src, cfg, opts, true)
 }
 
 #[test]
 fn standalone_c_completion_direct_bitset_and_mt() {
+    // Strictly 1-word bounded domain (0..500 -> <= 10 bits, activates TLX_DIRECT_BITSET_BITS > 0).
+    let bitset_src = r#"
+---- MODULE StandaloneDirectBitset ----
+EXTENDS Integers
+VARIABLES x
+Init == x \in 0..3
+Next ==
+    \/ (x < 500 /\ x' = x + 1)
+    \/ (x = 500 /\ x' = 0)
+Inv == x <= 500
+====
+"#;
+    let bitset_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for workers in [1, 4] {
+        let m = compare_with_interp(bitset_src, bitset_cfg, Options { workers, check_deadlock: true, ..Default::default() });
+        let src_c = m.standalone_src().unwrap();
+        assert!(!src_c.contains("#define TLX_DIRECT_BITSET_BITS 0\n"), "expected DirectBitset to be active");
+    }
+
+    // Parallel level expansion (>= 256 states on wide levels) with 4 workers.
     let src = r#"
 ---- MODULE StandaloneCounter ----
 EXTENDS Integers
@@ -41,7 +70,6 @@ Inv == x + y <= 50
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    // DirectBitset (<= 28 bits, 1 word): single-worker and multi-worker.
     for workers in [1, 4] {
         compare_with_interp(src, cfg, Options { workers, check_deadlock: true, ..Default::default() });
     }
@@ -112,6 +140,22 @@ Inv == x <= 7
         "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\n",
         Options { workers: 1, check_deadlock: true, ..Default::default() },
     );
+
+    // 5. Violating initial state: exact distinct, init_distinct, left, and in_init.
+    let init_viol_src = r#"
+---- MODULE StandaloneInitViol ----
+EXTENDS Integers
+VARIABLES x
+Init == x \in {0, 1, 2}
+Next == x' = x
+Inv == x # 1
+====
+"#;
+    compare_with_interp(
+        init_viol_src,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        Options { workers: 1, check_deadlock: true, ..Default::default() },
+    );
 }
 
 #[test]
@@ -130,14 +174,27 @@ Next ==
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\n";
-    // Force multiple Bucket64 growths (initial = 1024, distinct = 4096).
+    // Force multiple Bucket64 growths (initial = 1024, distinct = 4096) with wide MT levels.
     compare_with_interp(
         src,
         cfg,
         Options { workers: 4, check_deadlock: false, fp: FpConfig::growing(1 << 20).with_initial(1024), ..Default::default() },
     );
-    // Force transition into Bucket48 under tight maxmem (2 MiB -> Bucket64 > maxmem/2 when growing past 128K slots,
-    // and fixed small fp table triggers FpSetFull).
+    // Exercise Bucket48 compact quotiented table (n >= 4M, bytes64 > maxmem / 2) in both ST and MT.
+    for workers in [1, 4] {
+        compare_with_interp(
+            src,
+            cfg,
+            Options {
+                workers,
+                check_deadlock: false,
+                fp: FpConfig::growing(1 << 23).with_initial(1 << 22),
+                maxmem: 48 << 20,
+                ..Default::default()
+            },
+        );
+    }
+    // Fixed small fp table triggers FpSetFull with exact ceiling hard_at.
     let base = Arc::new(load(src, cfg));
     let full_opts = Options {
         workers: 1,
@@ -166,8 +223,26 @@ Sym == Permutations(N)
 Inv == \A n \in N : state[n] <= 3
 ====
 "#;
+    // 1. Complete exploration under S_3 symmetry: 1 worker uses standalone C,
+    //    while multi-worker uncertified symmetry falls back to representative order.
     let cfg = "CONSTANTS N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for workers in [1, 4] {
-        compare_with_interp(src, cfg, Options { workers, check_deadlock: false, ..Default::default() });
-    }
+    let m1 = compare_with_interp(src, cfg, Options { workers: 1, check_deadlock: false, ..Default::default() });
+    assert!(m1.standalone_src().unwrap().contains("#define TLX_HAS_SYMMETRY 1"), "expected compiled C symmetry");
+    let m4 = compare_with_interp_expect(src, cfg, Options { workers: 4, check_deadlock: false, ..Default::default() }, false);
+    assert!(m4.standalone_src().is_none(), "uncertified MT symmetry must bypass standalone C for representative order");
+
+    // 2. Symmetry invariant violation with trace reconstruction matching interpreter.
+    let viol_src = r#"
+---- MODULE StandaloneSymViol ----
+EXTENDS Integers, TLC
+CONSTANTS N
+VARIABLES state
+Init == state = [n \in N |-> 0]
+Next == \E n \in N : state[n] < 3 /\ state' = [state EXCEPT ![n] = @ + 1]
+Sym == Permutations(N)
+Inv == ~(\A n \in N : state[n] = 2)
+====
+"#;
+    let viol_cfg = "CONSTANTS N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    compare_with_interp(viol_src, viol_cfg, Options { workers: 1, check_deadlock: false, ..Default::default() });
 }
