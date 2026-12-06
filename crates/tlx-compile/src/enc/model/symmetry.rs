@@ -74,6 +74,21 @@ impl SymmetryEngine {
             SymmetryEngine::Explicit(e) => e.kind_preserving,
         }
     }
+
+    /// Generate C code for `tlx_state_fp(const uint64_t *s)` matching
+    /// [`orbit_fp`] bit-for-bit, when the symmetry group fits standalone C.
+    pub(super) fn standalone_fp_c(&self, base: &InterpModel, order: &[usize], layout: &Layout) -> Option<String> {
+        match self {
+            SymmetryEngine::Explicit(e) => crate::cgen::standalone_sym::generate_sym_fp_c(&e.group, order, layout),
+            SymmetryEngine::Factorized(f) => {
+                if !f.plain_words_orbit || f.wide_bitset.iter().any(|&w| w) {
+                    return None;
+                }
+                let group = crate::cgen::standalone_sym::expand_factor_group(&f.fg, base, layout)?;
+                crate::cgen::standalone_sym::generate_sym_fp_c(&group, &f.orbit_order, layout)
+            }
+        }
+    }
 }
 
 /// Per-variable factorized symmetry plans for `prod_g Sym(K_g)`.

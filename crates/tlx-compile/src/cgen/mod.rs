@@ -27,6 +27,8 @@
 
 mod expr;
 mod region;
+pub mod standalone;
+pub(crate) mod standalone_sym;
 mod stmt;
 
 use std::collections::HashMap;
@@ -131,6 +133,9 @@ pub struct CGen<'a> {
     refops: Option<Arc<crate::exec::refops::RefOpTable>>,
     /// Current action index when generating `act_i` (`None` in `init_fn`).
     action_id: Option<u32>,
+    /// Override `Stmt::Emit` call target for standalone whole-program C generation
+    /// (e.g. `Some("tlx_init_emit")` or `Some("tlx_emit_direct")` instead of `h->emit`).
+    pub(super) emit_fn: Option<&'static str>,
 }
 
 /// C name of an IR temporary.
@@ -171,6 +176,7 @@ impl<'a> CGen<'a> {
             loop_region: false,
             refops: None,
             action_id: None,
+            emit_fn: None,
         }
     }
 

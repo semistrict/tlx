@@ -58,8 +58,13 @@ static inline int tlx_cmpw(const uint64_t *a, const uint64_t *b, uint32_t n) {
 }
 static inline int64_t tlx_sorted_member(const uint64_t *s, const uint64_t *x, uint32_t n) {
   int64_t lo = 0, hi = (int64_t)s[0] - 1;
-  while (lo <= hi) { int64_t mid = (lo + hi) >> 1; int c = tlx_cmpw(s + 1 + mid * n, x, n);
-    if (c == 0) return 1; if (c < 0) lo = mid + 1; else hi = mid - 1; }
+  while (lo <= hi) {
+    int64_t mid = (lo + hi) >> 1;
+    int c = tlx_cmpw(s + 1 + mid * n, x, n);
+    if (c == 0) return 1;
+    if (c < 0) lo = mid + 1;
+    else hi = mid - 1;
+  }
   return 0;
 }
 static inline int tlx_sorted_insert(uint64_t *out, uint32_t words, const uint64_t *s, const uint64_t *x, uint32_t n, uint64_t max_card) {

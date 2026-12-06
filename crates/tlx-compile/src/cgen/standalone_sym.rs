@@ -1,0 +1,515 @@
+//! Compiled C symmetry canonicalization (`tlx_state_fp`) for standalone C
+//! executables.
+//!
+//! Translates finite encoded-word symmetry groups (`SymmetryEngine::Explicit`
+//! and small `SymmetryEngine::Factorized` with `|G| <= 120` and no wide
+//! bitsets / `Dyn` / `Ref` / dynamic witnesses) into a self-contained
+//! `static inline uint64_t tlx_state_fp(const uint64_t *s)` that computes the
+//! exact same canonical orbit representative and `tlx_fp_words` fingerprint as
+//! `enc::model::symmetry::orbit_fp`.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::sync::Arc;
+
+use tlx_eval::InterpModel;
+use tlx_layout::pack::FieldLoc;
+use tlx_layout::permute::{AtomPerm, FactorGroupSpec, FlatOp, PermPlan};
+use tlx_layout::Layout;
+use tlx_value::{ScalarsetLayout, SymAtom, Value};
+
+/// Maximum symmetry group size expanded into direct standalone C code.
+const MAX_STANDALONE_SYM_ORDER: usize = 120;
+
+/// Maximum generated C source size for `tlx_state_fp` before falling back to
+/// the Rust explorer (keeps C compile time fast).
+const MAX_SYM_C_BYTES: usize = 384 * 1024;
+
+struct SymCGen {
+    u64_tables: HashMap<Vec<u64>, String>,
+    u32_tables: HashMap<Vec<u32>, String>,
+    statics: String,
+    next_id: usize,
+}
+
+impl SymCGen {
+    fn new() -> Self {
+        Self { u64_tables: HashMap::new(), u32_tables: HashMap::new(), statics: String::new(), next_id: 0 }
+    }
+
+    fn fresh(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn u64_table(&mut self, vals: &[u64]) -> String {
+        if let Some(name) = self.u64_tables.get(vals) {
+            return name.clone();
+        }
+        let id = self.u64_tables.len();
+        let name = format!("tlx_sym_u64_{id}");
+        write!(self.statics, "static const uint64_t {name}[{}] = {{", vals.len().max(1)).unwrap();
+        for (i, &v) in vals.iter().enumerate() {
+            if i > 0 {
+                self.statics.push(',');
+            }
+            write!(self.statics, "{v}ULL").unwrap();
+        }
+        if vals.is_empty() {
+            self.statics.push('0');
+        }
+        self.statics.push_str("};\n");
+        self.u64_tables.insert(vals.to_vec(), name.clone());
+        name
+    }
+
+    fn u32_table(&mut self, vals: &[u32]) -> String {
+        if let Some(name) = self.u32_tables.get(vals) {
+            return name.clone();
+        }
+        let id = self.u32_tables.len();
+        let name = format!("tlx_sym_u32_{id}");
+        write!(self.statics, "static const uint32_t {name}[{}] = {{", vals.len().max(1)).unwrap();
+        for (i, &v) in vals.iter().enumerate() {
+            if i > 0 {
+                self.statics.push(',');
+            }
+            write!(self.statics, "{v}u").unwrap();
+        }
+        if vals.is_empty() {
+            self.statics.push('0');
+        }
+        self.statics.push_str("};\n");
+        self.u32_tables.insert(vals.to_vec(), name.clone());
+        name
+    }
+
+    fn emit_plan(&mut self, plan: &PermPlan, src: &str, dst: &str, ind: usize, out: &mut String) -> Option<()> {
+        let pad = "  ".repeat(ind.min(8));
+        match plan {
+            PermPlan::Copy(0) => {}
+            PermPlan::Copy(n) if *n <= 4 => {
+                for k in 0..*n {
+                    writeln!(out, "{pad}({dst})[{k}] = ({src})[{k}];").unwrap();
+                }
+            }
+            PermPlan::Copy(n) => {
+                writeln!(out, "{pad}memcpy({dst}, {src}, {}u);", *n * 8).unwrap();
+            }
+            PermPlan::Atom(map) => {
+                let tbl = self.u64_table(map);
+                writeln!(out, "{pad}({dst})[0] = {tbl}[({src})[0]];").unwrap();
+            }
+            PermPlan::Flat(ops) => {
+                let k = self.fresh();
+                writeln!(out, "{pad}{{ const uint64_t *fs{k} = {src}; uint64_t *fd{k} = {dst};").unwrap();
+                for op in ops.iter() {
+                    match op {
+                        FlatOp::Zero { dst: d, len: 1 } => writeln!(out, "{pad}  fd{k}[{d}] = 0;").unwrap(),
+                        FlatOp::Zero { dst: d, len } => writeln!(out, "{pad}  memset(fd{k} + {d}, 0, {}u);", *len as usize * 8).unwrap(),
+                        FlatOp::Copy { src: s, dst: d, len } if *len <= 4 => {
+                            for j in 0..*len {
+                                writeln!(out, "{pad}  fd{k}[{}] = fs{k}[{}];", d + j, s + j).unwrap();
+                            }
+                        }
+                        FlatOp::Copy { src: s, dst: d, len } => {
+                            writeln!(out, "{pad}  memcpy(fd{k} + {d}, fs{k} + {s}, {}u);", *len as usize * 8).unwrap();
+                        }
+                        FlatOp::Atom { src: s, dst: d, map } => {
+                            let tbl = self.u64_table(map);
+                            writeln!(out, "{pad}  fd{k}[{d}] = {tbl}[fs{k}[{s}]];").unwrap();
+                        }
+                        FlatOp::BitCopy { src: s, dst: d } => {
+                            writeln!(
+                                out,
+                                "{pad}  tlx_bset(fd{k}, {}, {}, {}, tlx_bget(fs{k}, {}, {}, {}));",
+                                d.word, d.shift, d.bits, s.word, s.shift, s.bits
+                            )
+                            .unwrap();
+                        }
+                        FlatOp::BitAtom { src: s, dst: d, map } => {
+                            let tbl = self.u64_table(map);
+                            writeln!(
+                                out,
+                                "{pad}  tlx_bset(fd{k}, {}, {}, {}, {tbl}[tlx_bget(fs{k}, {}, {}, {})]);",
+                                d.word, d.shift, d.bits, s.word, s.shift, s.bits
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            PermPlan::Bitset { map, words } => {
+                let tbl = self.u32_table(map);
+                let k = self.fresh();
+                writeln!(out, "{pad}{{ const uint64_t *bs{k} = {src}; uint64_t *bd{k} = {dst};").unwrap();
+                for w in 0..*words {
+                    writeln!(out, "{pad}  bd{k}[{w}] = 0;").unwrap();
+                }
+                for w in 0..*words {
+                    writeln!(
+                        out,
+                        "{pad}  {{ uint64_t b{k} = bs{k}[{w}]; while (b{k}) {{ uint32_t r{k} = {}u + (uint32_t)__builtin_ctzll(b{k}); b{k} &= b{k} - 1; uint32_t t{k} = {tbl}[r{k}]; bd{k}[t{k} >> 6] |= 1ULL << (t{k} & 63u); }} }}",
+                        w * 64
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            PermPlan::Slots { src: so, dst: do_, plans } => {
+                let k = self.fresh();
+                writeln!(out, "{pad}{{ const uint64_t *ss{k} = {src}; uint64_t *sd{k} = {dst};").unwrap();
+                for ((&s_off, &d_off), p) in so.iter().zip(do_.iter()).zip(plans.iter()) {
+                    self.emit_plan(p, &format!("ss{k} + {s_off}"), &format!("sd{k} + {d_off}"), ind + 1, out)?;
+                }
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            PermPlan::Seq { elem, elem_words, words } => {
+                let k = self.fresh();
+                let ew = *elem_words;
+                writeln!(
+                    out,
+                    "{pad}{{ const uint64_t *qs{k} = {src}; uint64_t *qd{k} = {dst}; uint64_t qn{k} = qs{k}[0]; qd{k}[0] = qn{k};"
+                )
+                .unwrap();
+                writeln!(out, "{pad}  for (uint64_t qi{k} = 0; qi{k} < qn{k}; qi{k}++) {{").unwrap();
+                self.emit_plan(elem, &format!("qs{k} + 1 + qi{k} * {ew}u"), &format!("qd{k} + 1 + qi{k} * {ew}u"), ind + 2, out)?;
+                writeln!(out, "{pad}  }}").unwrap();
+                writeln!(
+                    out,
+                    "{pad}  if (1u + qn{k} * {ew}u < {words}u) memset(qd{k} + 1 + qn{k} * {ew}u, 0, ({words}u - (1u + qn{k} * {ew}u)) * 8u); }}"
+                )
+                .unwrap();
+            }
+            PermPlan::SeqBits { bits, map, words } => {
+                let tbl = self.u64_table(map);
+                let k = self.fresh();
+                writeln!(
+                    out,
+                    "{pad}{{ const uint64_t *qs{k} = {src}; uint64_t *qd{k} = {dst}; uint64_t qn{k} = qs{k}[0]; qd{k}[0] = qn{k}; memset(qd{k} + 1, 0, {}u);",
+                    words.saturating_sub(1) * 8
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{pad}  for (uint64_t qi{k} = 0; qi{k} < qn{k}; qi{k}++) tlx_sset(qd{k} + 1, {bits}u, qi{k}, {tbl}[tlx_sget(qs{k} + 1, {bits}u, qi{k})]); }}"
+                )
+                .unwrap();
+            }
+            PermPlan::Union { arms, words } => {
+                let k = self.fresh();
+                writeln!(
+                    out,
+                    "{pad}{{ const uint64_t *us{k} = {src}; uint64_t *ud{k} = {dst}; memset(ud{k}, 0, {}u); uint64_t ut{k} = us{k}[0]; ud{k}[0] = ut{k}; switch (ut{k}) {{",
+                    *words * 8
+                )
+                .unwrap();
+                for (ai, arm) in arms.iter().enumerate() {
+                    writeln!(out, "{pad}  case {ai}ULL: {{").unwrap();
+                    self.emit_plan(arm, &format!("us{k} + 1"), &format!("ud{k} + 1"), ind + 2, out)?;
+                    writeln!(out, "{pad}    break; }}").unwrap();
+                }
+                writeln!(out, "{pad}  }} }}").unwrap();
+            }
+            PermPlan::Sorted { elem, elem_words, words } => {
+                let k = self.fresh();
+                let ew = *elem_words;
+                writeln!(
+                    out,
+                    "{pad}{{ const uint64_t *as{k} = {src}; uint64_t *ad{k} = {dst}; uint64_t an{k} = as{k}[0]; ad{k}[0] = an{k};"
+                )
+                .unwrap();
+                writeln!(out, "{pad}  for (uint64_t ai{k} = 0; ai{k} < an{k}; ai{k}++) {{").unwrap();
+                self.emit_plan(elem, &format!("as{k} + 1 + ai{k} * {ew}u"), &format!("ad{k} + 1 + ai{k} * {ew}u"), ind + 2, out)?;
+                writeln!(out, "{pad}  }}").unwrap();
+                writeln!(
+                    out,
+                    "{pad}  if (1u + an{k} * {ew}u < {words}u) memset(ad{k} + 1 + an{k} * {ew}u, 0, ({words}u - (1u + an{k} * {ew}u)) * 8u);"
+                )
+                .unwrap();
+                writeln!(out, "{pad}  tlx_sym_sort_entries(ad{k} + 1, an{k}, {ew}u, {ew}u); }}").unwrap();
+            }
+            PermPlan::Map { keys, bitset_words, range, range_words, words, dynamic_witness } => {
+                if *dynamic_witness {
+                    return None;
+                }
+                let tbl = self.u32_table(keys);
+                let k = self.fresh();
+                let bw = *bitset_words;
+                let rw = *range_words;
+                writeln!(out, "{pad}{{ const uint64_t *ms{k} = {src}; uint64_t *md{k} = {dst}; memset(md{k}, 0, {}u);", *words * 8)
+                    .unwrap();
+                for wi in 0..bw {
+                    writeln!(
+                        out,
+                        "{pad}  {{ uint64_t mb{k} = ms{k}[{wi}]; while (mb{k}) {{ uint32_t mr{k} = {}u + (uint32_t)__builtin_ctzll(mb{k}); mb{k} &= mb{k} - 1; uint32_t mt{k} = {tbl}[mr{k}]; md{k}[mt{k} >> 6] |= 1ULL << (mt{k} & 63u);",
+                        wi * 64
+                    )
+                    .unwrap();
+                    self.emit_plan(
+                        range,
+                        &format!("ms{k} + {bw}u + (size_t)mr{k} * {rw}u"),
+                        &format!("md{k} + {bw}u + (size_t)mt{k} * {rw}u"),
+                        ind + 2,
+                        out,
+                    )?;
+                    writeln!(out, "{pad}  }} }}").unwrap();
+                }
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            PermPlan::MapBits { keys, bitset_words, bits, map, words, dynamic_witness } => {
+                if *dynamic_witness {
+                    return None;
+                }
+                let ktbl = self.u32_table(keys);
+                let vtbl = map.as_ref().map(|m| self.u64_table(m));
+                let k = self.fresh();
+                let bw = *bitset_words;
+                writeln!(out, "{pad}{{ const uint64_t *ms{k} = {src}; uint64_t *md{k} = {dst}; memset(md{k}, 0, {}u);", *words * 8)
+                    .unwrap();
+                for wi in 0..bw {
+                    writeln!(
+                        out,
+                        "{pad}  {{ uint64_t mb{k} = ms{k}[{wi}]; while (mb{k}) {{ uint32_t mr{k} = {}u + (uint32_t)__builtin_ctzll(mb{k}); mb{k} &= mb{k} - 1; uint32_t mt{k} = {ktbl}[mr{k}]; md{k}[mt{k} >> 6] |= 1ULL << (mt{k} & 63u);",
+                        wi * 64
+                    )
+                    .unwrap();
+                    if let Some(vt) = &vtbl {
+                        writeln!(out, "{pad}    tlx_sset(md{k} + {bw}u, {bits}u, mt{k}, {vt}[tlx_sget(ms{k} + {bw}u, {bits}u, mr{k})]);")
+                            .unwrap();
+                    } else {
+                        writeln!(out, "{pad}    tlx_sset(md{k} + {bw}u, {bits}u, mt{k}, tlx_sget(ms{k} + {bw}u, {bits}u, mr{k}));")
+                            .unwrap();
+                    }
+                    writeln!(out, "{pad}  }} }}").unwrap();
+                }
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            PermPlan::SortedMap { key, range, dims, words, dynamic_witness } => {
+                if *dynamic_witness {
+                    return None;
+                }
+                let k = self.fresh();
+                let kw = dims.key_words;
+                let rw = dims.range_words;
+                let ew = dims.entry_words();
+                writeln!(
+                    out,
+                    "{pad}{{ const uint64_t *sm{k} = {src}; uint64_t *dm{k} = {dst}; uint64_t sn{k} = sm{k}[0]; dm{k}[0] = sn{k};"
+                )
+                .unwrap();
+                writeln!(out, "{pad}  for (uint64_t si{k} = 0; si{k} < sn{k}; si{k}++) {{").unwrap();
+                self.emit_plan(key, &format!("sm{k} + 1 + si{k} * {ew}u"), &format!("dm{k} + 1 + si{k} * {ew}u"), ind + 2, out)?;
+                if rw > 0 {
+                    self.emit_plan(
+                        range,
+                        &format!("sm{k} + 1 + si{k} * {ew}u + {kw}u"),
+                        &format!("dm{k} + 1 + si{k} * {ew}u + {kw}u"),
+                        ind + 2,
+                        out,
+                    )?;
+                }
+                writeln!(out, "{pad}  }}").unwrap();
+                writeln!(
+                    out,
+                    "{pad}  if (1u + sn{k} * {ew}u < {words}u) memset(dm{k} + 1 + sn{k} * {ew}u, 0, ({words}u - (1u + sn{k} * {ew}u)) * 8u);"
+                )
+                .unwrap();
+                if !key.is_identity() {
+                    writeln!(out, "{pad}  if (sn{k} > 1) tlx_sym_sort_entries(dm{k} + 1, sn{k}, {ew}u, {kw}u);").unwrap();
+                }
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            PermPlan::Dyn(..) | PermPlan::Ref(..) => return None,
+        }
+        Some(())
+    }
+}
+
+/// Enumerate all permutations of `0..n` (for small `n`, total product `<= 120`).
+fn all_perms(n: usize) -> Vec<Vec<usize>> {
+    let mut cur: Vec<usize> = (0..n).collect();
+    let mut out = Vec::new();
+    fn rec(k: usize, cur: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if k == cur.len() {
+            out.push(cur.to_vec());
+            return;
+        }
+        for i in k..cur.len() {
+            cur.swap(k, i);
+            rec(k + 1, cur, out);
+            cur.swap(k, i);
+        }
+    }
+    rec(0, &mut cur, &mut out);
+    out
+}
+
+/// Expand a small factorized symmetric-group product `prod_g S_{k_g}` into
+/// explicit `Vec<Vec<PermPlan>>` when `|G| <= MAX_STANDALONE_SYM_ORDER`.
+pub(crate) fn expand_factor_group(fg: &FactorGroupSpec, base: &InterpModel, layout: &Layout) -> Option<Vec<Vec<PermPlan>>> {
+    let mut total = 1usize;
+    for f in &fg.factors {
+        let k = f.keys.len();
+        for m in 2..=k {
+            total = total.checked_mul(m)?;
+            if total > MAX_STANDALONE_SYM_ORDER {
+                return None;
+            }
+        }
+    }
+    if total <= 1 {
+        return None;
+    }
+    let factor_perms: Vec<Vec<Vec<usize>>> = fg.factors.iter().map(|f| all_perms(f.keys.len())).collect();
+    let var_layouts = base.scalarset_layouts();
+    let var_layout = |i: usize| var_layouts.and_then(|ls| ls.get(i)).unwrap_or(&ScalarsetLayout::Plain);
+
+    let mut group = Vec::with_capacity(total);
+    let mut idxs = vec![0usize; factor_perms.len()];
+    loop {
+        let mut map: HashMap<SymAtom, Value> = HashMap::new();
+        for (fi, f) in fg.factors.iter().enumerate() {
+            let p = &factor_perms[fi][idxs[fi]];
+            for (k_i, &dst_i) in p.iter().enumerate() {
+                map.insert(f.keys[k_i], f.keys[dst_i].to_value());
+            }
+        }
+        let perm: AtomPerm =
+            Arc::new(move |v: &Value| SymAtom::from_any_value(v).and_then(|a| map.get(&a)).cloned().unwrap_or_else(|| v.clone()));
+        let mut plans = Vec::with_capacity(layout.vars.len());
+        for (i, s) in layout.vars.iter().enumerate() {
+            plans.push(PermPlan::compile_with_layout(s, &perm, var_layout(i))?);
+        }
+        group.push(plans);
+
+        // Next tuple in Cartesian product.
+        let mut carry = true;
+        for fi in (0..factor_perms.len()).rev() {
+            if carry {
+                idxs[fi] += 1;
+                if idxs[fi] < factor_perms[fi].len() {
+                    carry = false;
+                } else {
+                    idxs[fi] = 0;
+                }
+            }
+        }
+        if carry {
+            break;
+        }
+    }
+    Some(group)
+}
+
+/// Generate C code defining `static inline uint64_t tlx_state_fp(const uint64_t *s)`
+/// matching `orbit_fp` for `group` and variable comparison order `order`.
+pub(crate) fn generate_sym_fp_c(group: &[Vec<PermPlan>], order: &[usize], layout: &Layout) -> Option<String> {
+    if group.is_empty() || group.len() > MAX_STANDALONE_SYM_ORDER || layout.words == 0 {
+        return None;
+    }
+    if (0..layout.vars.len()).any(|i| {
+        let n = layout.node(i);
+        n.has_dyn_or_ref() || n.has_dynamic_witness()
+    }) {
+        return None;
+    }
+
+    // Collect non-identity permutations.
+    let non_id: Vec<&Vec<PermPlan>> = group.iter().filter(|ps| ps.iter().any(|p| !p.is_identity())).collect();
+    if non_id.is_empty() {
+        return Some("static inline uint64_t tlx_state_fp(const uint64_t *s) { return tlx_fp_words(s, TLX_WORDS); }\n".into());
+    }
+
+    // Only variables that can actually change under at least one permutation
+    // need to be permuted and compared (invariant variables always compare Equal).
+    let moved_vars: Vec<usize> = order.iter().copied().filter(|&i| non_id.iter().any(|ps| !ps[i].is_identity())).collect();
+    if moved_vars.is_empty() {
+        return Some("static inline uint64_t tlx_state_fp(const uint64_t *s) { return tlx_fp_words(s, TLX_WORDS); }\n".into());
+    }
+
+    let mut cg = SymCGen::new();
+    let mut body = String::with_capacity(8192);
+    writeln!(body, "static inline uint64_t tlx_state_fp(const uint64_t *s) {{").unwrap();
+    writeln!(body, "  uint64_t best[TLX_WORD_STORAGE], buf[TLX_WORD_STORAGE];").unwrap();
+    writeln!(body, "  memcpy(best, s, TLX_WORDS * 8u);").unwrap();
+    writeln!(body, "  memcpy(buf, s, TLX_WORDS * 8u);").unwrap();
+
+    for (pi, plans) in non_id.iter().enumerate() {
+        writeln!(body, "  {{ int less_ = 0;").unwrap();
+        for &vi in &moved_vars {
+            let plan = &plans[vi];
+            match layout.var_loc(vi) {
+                FieldLoc::Words(lo) => {
+                    let w = layout.node(vi).words();
+                    if w == 0 {
+                        continue;
+                    }
+                    cg.emit_plan(plan, &format!("s + {lo}"), &format!("buf + {lo}"), 2, &mut body)?;
+                    if w == 1 {
+                        writeln!(
+                            body,
+                            "    if (!less_) {{ uint64_t a_ = buf[{lo}], b_ = best[{lo}]; if (a_ > b_) goto sym_next_{pi}; if (a_ < b_) less_ = 1; }}"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            body,
+                            "    if (!less_) {{ int c_ = tlx_cmpw(buf + {lo}, best + {lo}, {w}u); if (c_ > 0) goto sym_next_{pi}; if (c_ < 0) less_ = 1; }}"
+                        )
+                        .unwrap();
+                    }
+                }
+                FieldLoc::Bits(pos) => {
+                    writeln!(body, "    {{ uint64_t raw_ = tlx_bget(s, {}, {}, {});", pos.word, pos.shift, pos.bits).unwrap();
+                    if plan.is_identity() {
+                        writeln!(body, "      uint64_t out_ = raw_;").unwrap();
+                    } else {
+                        writeln!(body, "      uint64_t in1_[1] = {{raw_}}, out1_[1] = {{0}};").unwrap();
+                        cg.emit_plan(plan, "in1_", "out1_", 3, &mut body)?;
+                        writeln!(body, "      uint64_t out_ = out1_[0];").unwrap();
+                    }
+                    writeln!(body, "      tlx_bset(buf, {}, {}, {}, out_);", pos.word, pos.shift, pos.bits).unwrap();
+                    writeln!(
+                        body,
+                        "      if (!less_) {{ uint64_t b_ = tlx_bget(best, {}, {}, {}); if (out_ > b_) goto sym_next_{pi}; if (out_ < b_) less_ = 1; }} }}",
+                        pos.word, pos.shift, pos.bits
+                    )
+                    .unwrap();
+                }
+            }
+            if body.len() + cg.statics.len() > MAX_SYM_C_BYTES {
+                return None;
+            }
+        }
+        writeln!(body, "    if (less_) memcpy(best, buf, TLX_WORDS * 8u);").unwrap();
+        writeln!(body, "  }} sym_next_{pi}: ;").unwrap();
+    }
+    writeln!(body, "  return tlx_fp_words(best, TLX_WORDS);").unwrap();
+    writeln!(body, "}}\n").unwrap();
+
+    let mut out = String::with_capacity(cg.statics.len() + body.len() + 512);
+    if body.contains("tlx_sym_sort_entries") {
+        out.push_str(
+            "static void tlx_sym_sort_entries(uint64_t *arr, uint64_t n, uint32_t ew, uint32_t kw) {\n\
+               uint64_t tmp[64];\n\
+               uint64_t *key = ew <= 64u ? tmp : (uint64_t *)malloc((size_t)ew * 8u);\n\
+               for (uint64_t i = 1; i < n; i++) {\n\
+                 memcpy(key, arr + i * ew, (size_t)ew * 8u);\n\
+                 uint64_t j = i;\n\
+                 while (j > 0 && tlx_cmpw(arr + (j - 1) * ew, key, kw) > 0) {\n\
+                   memcpy(arr + j * ew, arr + (j - 1) * ew, (size_t)ew * 8u);\n\
+                   j--;\n\
+                 }\n\
+                 memcpy(arr + j * ew, key, (size_t)ew * 8u);\n\
+               }\n\
+               if (ew > 64u) free(key);\n\
+             }\n",
+        );
+    }
+    out.push_str(&cg.statics);
+    out.push_str(&body);
+    Some(out)
+}

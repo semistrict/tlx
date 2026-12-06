@@ -1,0 +1,246 @@
+//! Execution driver for the whole-program standalone C executable.
+//!
+//! When a check is eligible (pure-C Init/actions/predicates, no liveness
+//! behavior graph, no value-store GC, no checkpoint/observer/stats/paranoid),
+//! compiles a single self-contained C executable (without `-fPIC`/`-shared` or
+//! any Rust-C FFI boundary), runs it, forwards progress reports, and maps its
+//! result back into a standard `tlx_runtime::Report<EState>` (reconstructing
+//! counterexample traces via `rebuild_trace_from_fps`). Any unsupported runtime
+//! condition (layout miss, runtime error, memory-limit spill) returns `None` so
+//! `driver.rs` transparently falls back to the Rust explorer.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use tlx_eval::InterpModel;
+use tlx_native::build::{build_exe, build_exe_pgo, BuildOptions};
+use tlx_runtime::io::SpillMode;
+use tlx_runtime::queue::BlockKinds;
+use tlx_runtime::{outdegree_from_counts, rebuild_trace_from_fps, LiveStats, Model, Options, Outcome, Report, Stats};
+
+use super::model::{EState, EncModel};
+use crate::settings::{Jit, Settings};
+
+const ST_OK: i32 = 0;
+const ST_INV_VIOLATED: i32 = 1;
+const ST_APROP_VIOLATED: i32 = 2;
+const ST_DEADLOCK: i32 = 3;
+const ST_FP_FULL: i32 = 4;
+
+/// Whether the run-level options and model flags permit using the standalone C
+/// executable (checked before building `EncModel` so we can skip building a
+/// redundant `.so` / JIT library when standalone C will handle the run).
+pub(super) fn opts_eligible(base: &InterpModel, opts: &Options, settings: &Settings) -> bool {
+    if settings.no_native
+        || settings.paranoid
+        || settings.inject.is_some()
+        || settings.escape
+        || settings.jit == Jit::Only
+        || !base.live.is_empty()
+        || base.has_init_properties()
+        || base.uses_trace()
+        || base.coverage
+        || base.has_symmetry_check()
+        || !base.can_pipeline_successors()
+        || opts.coverage
+        || opts.continue_on_violation
+        || opts.checkpoint.as_ref().is_some_and(|c| c.explicit())
+        || opts.safepoint_every != 0
+        || opts.spill.mode() == SpillMode::Always
+        || opts.queue.kinds != BlockKinds::Auto
+        || tlx_runtime::stats::on()
+    {
+        return false;
+    }
+    if opts.workers > 1 && base.needs_representative_order() {
+        return false;
+    }
+    let env = tlx_base::knobs::Env::process();
+    if env.flag("TLX_NO_STANDALONE") || env.is_set("TLX_CC_AT_EXIT_MS") || env.is_set("TLX_CC_DELAY_MS") {
+        return false;
+    }
+    if !tlx_native::build::compiler_available(&BuildOptions::default().cc) {
+        return false;
+    }
+    true
+}
+
+/// Try running `m` via its compiled whole-program standalone C executable.
+/// Returns `Some(Report)` on a complete verdict (`Ok`, safety violation,
+/// deadlock, or `FpSetFull`), or `None` to fall back transparently to
+/// `tlx_runtime::explore_from`.
+pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings) -> Option<Report<EState>> {
+    if !opts_eligible(&m.base, opts, settings) || m.value_store().is_some() {
+        return None;
+    }
+    let src = m.standalone_src.as_deref()?;
+    let build_opts = BuildOptions::default();
+    let use_pgo = tlx_base::knobs::Env::process().flag("TLX_PGO");
+    let exe = if use_pgo {
+        let train_fp_init = if opts.fp.limit >= (1 << 21) && !opts.fp.fixed { 1usize << 21 } else { opts.fp.initial };
+        let train_args = vec![
+            "--workers".into(),
+            opts.workers.max(1).to_string(),
+            "--deadlock".into(),
+            if opts.check_deadlock { "1" } else { "0" }.into(),
+            "--fp-init".into(),
+            train_fp_init.to_string(),
+            "--fp-limit".into(),
+            opts.fp.limit.to_string(),
+            "--train-ms".into(),
+            "400".into(),
+            "--train-states".into(),
+            "5000000".into(),
+        ];
+        match build_exe_pgo(src, &build_opts, &train_args) {
+            Ok(p) => p,
+            Err(e) => {
+                tlx_base::diag::emit(tlx_base::diag::Topic::Compile, format_args!("standalone C PGO build failed: {e}"));
+                return None;
+            }
+        }
+    } else {
+        match build_exe(src, &build_opts) {
+            Ok(p) => p,
+            Err(e) => {
+                tlx_base::diag::emit(tlx_base::diag::Topic::Compile, format_args!("standalone C build failed: {e}"));
+                return None;
+            }
+        }
+    };
+
+    let started = Instant::now();
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--workers", &opts.workers.max(1).to_string()])
+        .args(["--deadlock", if opts.check_deadlock { "1" } else { "0" }])
+        .args(["--fp-init", &opts.fp.initial.to_string()])
+        .args(["--fp-limit", &opts.fp.limit.to_string()])
+        .args(["--fp-fixed", if opts.fp.fixed { "1" } else { "0" }])
+        .args(["--maxmem", &opts.maxmem.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(p) = &opts.progress {
+        cmd.args(["--progress-first-ms", &p.first.as_millis().max(1).to_string()]);
+        cmd.args(["--progress-every-ms", &p.every.as_millis().max(1).to_string()]);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = BufReader::new(stdout);
+
+    let mut init_distinct_seen = 0u64;
+    let mut result_line: Option<Vec<u64>> = None;
+    let mut result_status: Option<i32> = None;
+    let mut outdeg_counts = [0u64; 32];
+    let mut trace_fps: Vec<u64> = Vec::new();
+
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("I") => {
+                if let (Some(ig), Some(id)) = (parts.next().and_then(|s| s.parse().ok()), parts.next().and_then(|s| s.parse().ok())) {
+                    init_distinct_seen = id;
+                    if let Some(p) = &opts.progress {
+                        (p.init_done)(ig, id);
+                    }
+                }
+            }
+            Some("P") => {
+                if let (Some(gen), Some(dist), Some(q), Some(depth)) = (
+                    parts.next().and_then(|s| s.parse().ok()),
+                    parts.next().and_then(|s| s.parse().ok()),
+                    parts.next().and_then(|s| s.parse().ok()),
+                    parts.next().and_then(|s| s.parse().ok()),
+                ) {
+                    if let Some(p) = &opts.progress {
+                        let live = LiveStats {
+                            generated: gen,
+                            distinct: dist,
+                            queue: q,
+                            diameter: depth,
+                            initial: init_distinct_seen,
+                            duration_secs: started.elapsed().as_secs(),
+                        };
+                        (p.report)(&live);
+                    }
+                }
+            }
+            Some("R") => {
+                let Some(st) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { continue };
+                let vals: Vec<u64> = parts.filter_map(|s| s.parse::<u64>().ok()).collect();
+                if vals.len() >= 9 {
+                    result_status = Some(st);
+                    result_line = Some(vals);
+                }
+            }
+            Some("O") => {
+                for (slot, tok) in outdeg_counts.iter_mut().zip(parts) {
+                    if let Ok(v) = tok.parse::<u64>() {
+                        *slot = v;
+                    }
+                }
+            }
+            Some("T") => {
+                let _len = parts.next();
+                trace_fps = parts.filter_map(|s| s.parse::<u64>().ok()).collect();
+            }
+            _ => {}
+        }
+    }
+
+    let exit = child.wait().ok()?;
+    if !exit.success() {
+        return None;
+    }
+    let st = result_status?;
+    let vals = result_line?;
+    if !matches!(st, ST_OK | ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK | ST_FP_FULL) {
+        return None;
+    }
+
+    let in_init = vals[0] != 0;
+    let init_generated = vals[1];
+    let init_distinct = vals[2];
+    let generated = vals[3];
+    let distinct = vals[4];
+    let depth = vals[5] as u32;
+    let left = vals[6];
+    let viol_idx = vals[7] as usize;
+    let fp_full_entries = vals[8];
+
+    let outcome = match st {
+        ST_OK => Outcome::Ok,
+        ST_INV_VIOLATED => Outcome::InvariantViolated(m.invariant_names().get(viol_idx)?.clone()),
+        ST_APROP_VIOLATED => Outcome::ActionPropertyViolated(m.action_property_names().get(viol_idx)?.clone()),
+        ST_DEADLOCK => Outcome::Deadlock,
+        ST_FP_FULL => Outcome::FpSetFull { entries: fp_full_entries },
+        _ => return None,
+    };
+
+    let (trace, trace_note) = if matches!(st, ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK) && !trace_fps.is_empty() {
+        rebuild_trace_from_fps(m, &trace_fps, &outcome)
+    } else {
+        (Vec::new(), None)
+    };
+
+    let stats = Stats { init_generated, init_distinct, generated, distinct, depth, left, outdegree: outdegree_from_counts(outdeg_counts) };
+
+    Some(Report {
+        stats,
+        outcome,
+        trace,
+        trace_note,
+        trace_store_full: false,
+        continued: Vec::new(),
+        elapsed: started.elapsed(),
+        in_init,
+        live_witness: None,
+        live_graph: None,
+        live_error: None,
+        live_atoms_ok: true,
+        coverage: None,
+    })
+}

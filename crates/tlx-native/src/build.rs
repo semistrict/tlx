@@ -1,10 +1,13 @@
 //! Compile generated C into a shared library, cached by content hash.
 
+use std::collections::HashMap;
 use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 /// How often `Build::wait_or_cancel` checks whether the build finished (a C
@@ -26,7 +29,8 @@ const SANITIZER_CFLAGS: &str = "-O1 -g -fsanitize=address,undefined";
 pub struct BuildOptions {
     /// Compiler executable (default: `$CC` or `cc`).
     pub cc: String,
-    /// Optimization flags (default `-O2`).
+    /// Optimization flags (default `-O3 -march=native` on x86_64 or
+    /// `-O3 -mcpu=native` on aarch64 when supported by `cc`, else `-O3`).
     pub opt: String,
     /// Debug build with sanitizers (default: whether `$TLX_CC_SANITIZE` is
     /// set). The host process must then load the sanitizer runtimes, e.g.
@@ -43,7 +47,61 @@ impl Default for BuildOptions {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
             home.join(".cache").join("tlx")
         });
-        BuildOptions { cc: env.string_or_default("CC"), opt: "-O2".into(), debug: env.flag("TLX_CC_SANITIZE"), cache_dir }
+        let cc = env.string_or_default("CC");
+        let debug = env.flag("TLX_CC_SANITIZE");
+        let opt = if debug { "-O3".into() } else { default_opt_flags(&cc) };
+        BuildOptions { cc, opt, debug, cache_dir }
+    }
+}
+
+/// Probe `cc` once per process for native target tuning flags (`-O3 -march=native`
+/// on x86_64, `-O3 -mcpu=native` on aarch64), falling back to `-O3`.
+fn default_opt_flags(cc: &str) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(flags) = guard.get(cc) {
+            return flags.clone();
+        }
+    }
+    let flags = probe_opt_flags(cc);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cc.to_string(), flags.clone());
+    }
+    flags
+}
+
+fn probe_opt_flags(cc: &str) -> String {
+    let candidate = if cfg!(target_arch = "x86_64") {
+        "-O3 -march=native"
+    } else if cfg!(target_arch = "aarch64") {
+        "-O3 -mcpu=native"
+    } else {
+        return "-O3".into();
+    };
+    if !compiler_available(cc) {
+        return "-O3".into();
+    }
+    let mut cmd = Command::new(cc);
+    without_sanitizer_preload(&mut cmd);
+    cmd.args(candidate.split_whitespace())
+        .args(["-std=c11", "-fPIC", "-S", "-x", "c", "-", "-o", "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let ok = cmd
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"int tlx_probe(void) { return 0; }\n");
+            }
+            child.wait()
+        })
+        .is_ok_and(|s| s.success());
+    if ok {
+        candidate.into()
+    } else {
+        "-O3".into()
     }
 }
 
@@ -185,6 +243,216 @@ pub fn prune_cache(cache: &Path, keep: &Path, limit: u64) -> usize {
 /// the same library that another process (or thread) is running.
 pub fn build(source: &str, opts: &BuildOptions) -> Result<PathBuf, String> {
     start(source, opts)?.wait()
+}
+
+fn exe_cache_slot<'a>(source: &str, opts: &'a BuildOptions, tag: &str) -> (PathBuf, PathBuf, &'a str) {
+    let flags = if opts.debug { SANITIZER_CFLAGS } else { opts.opt.as_str() };
+    let key = content_hash(&[b"tlx-exe-v1", tag.as_bytes(), source.as_bytes(), opts.cc.as_bytes(), flags.as_bytes()]);
+    let dir = opts.cache_dir.join(format!("{key:016x}"));
+    let exe = dir.join("model");
+    (dir, exe, flags)
+}
+
+/// Return the cached standalone executable for `source`, if already built.
+pub fn cached_exe(source: &str, opts: &BuildOptions, pgo: bool) -> Option<PathBuf> {
+    let (_, exe, _) = exe_cache_slot(source, opts, if pgo { "pgo" } else { "std" });
+    exe.exists().then_some(exe)
+}
+
+/// Compile a self-contained standalone C executable (no `-fPIC`, no `-shared`,
+/// no dynamic linking to host callbacks), cached by content hash.
+pub fn build_exe(source: &str, opts: &BuildOptions) -> Result<PathBuf, String> {
+    build_exe_inner(source, opts, None)
+}
+
+/// Compile a standalone C executable with Profile-Guided Optimization (PGO):
+/// builds an instrumented binary, runs a short bounded training pass with
+/// `train_args`, and recompiles the final binary with the collected profile.
+/// Falls back to [`build_exe`] if PGO tooling is unavailable or training fails.
+pub fn build_exe_pgo(source: &str, opts: &BuildOptions, train_args: &[String]) -> Result<PathBuf, String> {
+    if opts.debug {
+        return build_exe(source, opts);
+    }
+    match build_exe_inner(source, opts, Some(train_args)) {
+        Ok(exe) => Ok(exe),
+        Err(_) => build_exe(source, opts),
+    }
+}
+
+fn is_clang(cc: &str) -> bool {
+    let mut cmd = Command::new(cc);
+    without_sanitizer_preload(&mut cmd);
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("clang"))
+}
+
+fn find_llvm_profdata() -> Option<String> {
+    for cand in ["llvm-profdata", "llvm-profdata-19", "llvm-profdata-18", "llvm-profdata-17"] {
+        if compiler_available(cand) {
+            return Some(cand.into());
+        }
+    }
+    None
+}
+
+fn run_cc(cc: &str, args: &[String], log_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(cc);
+    without_sanitizer_preload(&mut cmd);
+    let log_file = File::create(log_path).map_err(|e| e.to_string())?;
+    let status = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file))
+        .status()
+        .map_err(|e| format!("cannot run {cc}: {e}"))?;
+    let diagnostics = std::fs::read_to_string(log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(log_path);
+    if !status.success() {
+        return Err(format!("C compilation failed: {}", first_error(&diagnostics)));
+    }
+    Ok(())
+}
+
+fn build_exe_inner(source: &str, opts: &BuildOptions, pgo_train_args: Option<&[String]>) -> Result<PathBuf, String> {
+    let tag = if pgo_train_args.is_some() { "pgo" } else { "std" };
+    let (dir, exe, flags) = exe_cache_slot(source, opts, tag);
+    if exe.exists() {
+        touch(&dir);
+        return Ok(exe);
+    }
+    if !compiler_available(&opts.cc) {
+        return Err(format!("no C compiler ({} not found)", opts.cc));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("build.lock"))
+        .map_err(|e| format!("cannot open the build lock in {}: {e}", dir.display()))?;
+    lock.lock().map_err(|e| format!("cannot lock the build in {}: {e}", dir.display()))?;
+    if exe.exists() {
+        touch(&dir);
+        return Ok(exe);
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let stem = format!("model.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let c_path = dir.join(format!("{stem}.c"));
+    std::fs::write(&c_path, source).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!("{stem}.exe"));
+    let log = dir.join(format!("{stem}.log"));
+
+    let base_args = || -> Vec<String> {
+        let mut a: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+        for s in ["-DNDEBUG", "-std=c11", "-Wno-unused", "-pthread"] {
+            a.push(s.into());
+        }
+        a
+    };
+
+    let build_res: Result<(), String> = if let Some(train_args) = pgo_train_args {
+        let inst_exe = dir.join(format!("{stem}.inst"));
+        let res = if is_clang(&opts.cc) {
+            let profdata_bin = find_llvm_profdata().ok_or_else(|| "llvm-profdata not found".to_string())?;
+            let profraw = dir.join(format!("{stem}.profraw"));
+            let profdata = dir.join(format!("{stem}.profdata"));
+            let mut a1 = base_args();
+            a1.push(format!("-fprofile-instr-generate={}", profraw.display()));
+            a1.push("-o".into());
+            a1.push(inst_exe.to_string_lossy().into_owned());
+            a1.push(c_path.to_string_lossy().into_owned());
+            let r = run_cc(&opts.cc, &a1, &log).and_then(|()| {
+                let st = Command::new(&inst_exe)
+                    .args(train_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("PGO training failed: {e}"))?;
+                if !st.success() || !profraw.exists() {
+                    return Err("PGO training did not produce profile".into());
+                }
+                let mut m = Command::new(&profdata_bin);
+                without_sanitizer_preload(&mut m);
+                let mst = m
+                    .args(["merge", "-output"])
+                    .arg(&profdata)
+                    .arg(&profraw)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("llvm-profdata merge failed: {e}"))?;
+                if !mst.success() {
+                    return Err("llvm-profdata merge failed".into());
+                }
+                let mut a2 = base_args();
+                a2.push(format!("-fprofile-instr-use={}", profdata.display()));
+                a2.push("-Wno-profile-instr-out-of-date".into());
+                a2.push("-Wno-profile-instr-unprofiled".into());
+                a2.push("-o".into());
+                a2.push(tmp.to_string_lossy().into_owned());
+                a2.push(c_path.to_string_lossy().into_owned());
+                run_cc(&opts.cc, &a2, &log)
+            });
+            let _ = std::fs::remove_file(&profraw);
+            let _ = std::fs::remove_file(&profdata);
+            r
+        } else {
+            let pgo_dir = dir.join(format!("{stem}.pgo"));
+            let _ = std::fs::create_dir_all(&pgo_dir);
+            // GCC embeds the output binary filename into its .gcda file path, so
+            // both the instrumented and profile-use builds must target the same `-o`.
+            let mut a1 = base_args();
+            a1.push(format!("-fprofile-generate={}", pgo_dir.display()));
+            a1.push("-o".into());
+            a1.push(tmp.to_string_lossy().into_owned());
+            a1.push(c_path.to_string_lossy().into_owned());
+            let r = run_cc(&opts.cc, &a1, &log).and_then(|()| {
+                let st = Command::new(&tmp)
+                    .args(train_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("PGO training failed: {e}"))?;
+                if !st.success() {
+                    return Err("PGO training failed".into());
+                }
+                let mut a2 = base_args();
+                a2.push(format!("-fprofile-use={}", pgo_dir.display()));
+                a2.push("-fprofile-correction".into());
+                a2.push("-Wno-missing-profile".into());
+                a2.push("-o".into());
+                a2.push(tmp.to_string_lossy().into_owned());
+                a2.push(c_path.to_string_lossy().into_owned());
+                run_cc(&opts.cc, &a2, &log)
+            });
+            let _ = std::fs::remove_dir_all(&pgo_dir);
+            r
+        };
+        let _ = std::fs::remove_file(&inst_exe);
+        res
+    } else {
+        let mut a = base_args();
+        a.push("-o".into());
+        a.push(tmp.to_string_lossy().into_owned());
+        a.push(c_path.to_string_lossy().into_owned());
+        run_cc(&opts.cc, &a, &log)
+    };
+
+    if let Err(e) = build_res {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&c_path);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &exe).map_err(|e| e.to_string())?;
+    let _ = std::fs::rename(&c_path, dir.join("model.c"));
+    prune(opts, &dir);
+    Ok(exe)
 }
 
 /// A build of a library started by `start`.

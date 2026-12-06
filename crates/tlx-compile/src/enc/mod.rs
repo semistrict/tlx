@@ -34,6 +34,7 @@ mod model;
 mod native;
 pub(crate) mod region_eq;
 mod speculate;
+mod standalone_run;
 
 pub use driver::{check, check_from, simulate, Checked};
 pub use model::{EState, EncModel};

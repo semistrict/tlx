@@ -9,7 +9,7 @@ use tlx_layout::store::StoreRef;
 
 use tlx_eval::model::State;
 use tlx_eval::InterpModel;
-use tlx_layout::infer::{grown_ints, map_value_ints, unify_records, widen_repeated, Hints};
+use tlx_layout::infer::{cap_layout_words, grown_ints, map_value_ints, unify_records, widen_repeated, Hints, MAX_VAR_WORDS};
 use tlx_layout::{Layout, Shape};
 use tlx_runtime::stats::{self, Metric};
 use tlx_runtime::{explore_from, Options, Outcome, Recovery, Report, ResumePoint, Start};
@@ -155,8 +155,9 @@ fn run_check(
     let mut searched = Duration::ZERO;
     let mut repeated = 0;
     let mut archive_lost = false;
+    let prefer_standalone = recover.is_none() && super::standalone_run::opts_eligible(&base, opts, settings);
     for attempt in first.. {
-        let mut m = spec.model(&base, settings, attempt);
+        let mut m = spec.model_with(&base, settings, attempt, prefer_standalone && resume.is_none());
         m.restartable = !spec.fallback;
         if attempt > first {
             m.note_restart();
@@ -257,7 +258,14 @@ fn run_check(
             (None, Some(c)) => Start::Resume(c),
             (None, None) => Start::Init,
         };
-        let (r, resume_point) = explore_from(&m, opts, start, retain);
+        let (r, resume_point) = if matches!(start, Start::Init) {
+            match super::standalone_run::try_run(&m, opts, settings) {
+                Some(report) => (report, None),
+                None => explore_from(&m, opts, start, retain),
+            }
+        } else {
+            explore_from(&m, opts, start, retain)
+        };
         // Check store exhaustion before classifying a miss as a refuted
         // closed-layout proof: a full value store surfaces through `Miss`,
         // which is a hard budget stop rather than a layout-widening miss.
@@ -548,7 +556,9 @@ impl Speculation {
         search: Option<&Options>,
     ) -> Result<Speculation, SpeculationError> {
         let hints = hints(base);
-        let (shapes, def_shapes) = speculate(base, &hints, settings, walk_depth, workers, search)?;
+        let (mut shapes, mut def_shapes) = speculate(base, &hints, settings, walk_depth, workers, search)?;
+        cap_layout_words(&mut shapes);
+        def_shapes.retain(|(_, s)| tlx_layout::layout::words(s) <= MAX_VAR_WORDS);
         let misses = vec![0; shapes.len()];
         let def_misses = vec![0; def_shapes.len()];
         Ok(Speculation {
@@ -568,10 +578,14 @@ impl Speculation {
 
     /// The model of attempt `attempt` (in the current shapes).
     fn model(&mut self, base: &Arc<InterpModel>, settings: &Settings, attempt: usize) -> EncModel {
+        self.model_with(base, settings, attempt, false)
+    }
+
+    fn model_with(&mut self, base: &Arc<InterpModel>, settings: &Settings, attempt: usize, prefer_standalone: bool) -> EncModel {
         let (shapes, defs) = self.layout_shapes();
         let layout = Arc::new(Layout::new(shapes));
         let t0 = Instant::now();
-        let m = EncModel::new_with_cache(base.clone(), layout, defs, settings, Some(&mut self.cache));
+        let m = EncModel::new_with_cache(base.clone(), layout, defs, settings, Some(&mut self.cache), prefer_standalone);
         log(format_args!("lowering and code generation: {:.2}s", t0.elapsed().as_secs_f64()));
         stats::set("state words", Metric::Count(m.layout.words as u64));
         stats::add_secs("model build (lowering, C generation)", t0.elapsed());
@@ -645,6 +659,8 @@ impl Speculation {
                 }
                 widen_alike(&old, &mut self.shapes, var, &mut self.def_shapes);
                 unify(&mut self.shapes, &mut self.def_shapes);
+                cap_layout_words(&mut self.shapes);
+                self.retain_small_defs();
                 self.closed = None;
                 true
             }
@@ -671,6 +687,8 @@ impl Speculation {
                 }
                 self.def_shapes[i].1 = w;
                 unify(&mut self.shapes, &mut self.def_shapes);
+                cap_layout_words(&mut self.shapes);
+                self.retain_small_defs();
                 self.closed = None;
                 true
             }
@@ -712,6 +730,19 @@ impl Speculation {
 }
 
 impl Speculation {
+    fn retain_small_defs(&mut self) {
+        let mut keep = Vec::with_capacity(self.def_shapes.len());
+        let mut keep_misses = Vec::with_capacity(self.def_misses.len());
+        for (entry, m) in self.def_shapes.drain(..).zip(self.def_misses.drain(..)) {
+            if tlx_layout::layout::words(&entry.1) <= MAX_VAR_WORDS {
+                keep.push(entry);
+                keep_misses.push(m);
+            }
+        }
+        self.def_shapes = keep;
+        self.def_misses = keep_misses;
+    }
+
     /// The shapes of the layout and of the materialized definitions: as
     /// speculated, except that with a value store a variable whose shape
     /// has `Dyn` parts is one `Ref` slot, and so are the `Dyn` components
