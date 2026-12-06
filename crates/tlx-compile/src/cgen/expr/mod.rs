@@ -126,11 +126,19 @@ impl CGen<'_> {
                 }
                 match e.ty {
                     Ty::Bool | Ty::Int => {
-                        format!("({{ {start}int64_t r_; if (fn_{func}({}, &r_)) return TLX_ERR; r_; }})", parts.join(", "))
+                        format!(
+                            "({{ {start}int64_t r_; if ({}fn_{func}({}, &r_)) return TLX_ERR; r_; }})",
+                            self.sym_prefix,
+                            parts.join(", ")
+                        )
                     }
                     Ty::Enc(sid) => {
                         let b = self.buf(self.words(sid));
-                        format!("({{ {start}if (fn_{func}({}, {b})) return TLX_ERR; (const uint64_t *){b}; }})", parts.join(", "))
+                        format!(
+                            "({{ {start}if ({}fn_{func}({}, {b})) return TLX_ERR; (const uint64_t *){b}; }})",
+                            self.sym_prefix,
+                            parts.join(", ")
+                        )
                     }
                     Ty::Val => return no("boxed call"),
                 }
@@ -202,7 +210,11 @@ impl CGen<'_> {
                     return no("conditional with mixed representations");
                 }
                 self.c_ty(t.ty)?;
-                format!("({} ? {} : {})", self.bool_expr(c)?, self.expr(t)?, self.expr(f)?)
+                if let ExprKind::Const(tlx_value::Value::Bool(b)) = &*c.kind {
+                    self.expr(if *b { t } else { f })?
+                } else {
+                    format!("({} ? {} : {})", self.bool_expr(c)?, self.expr(t)?, self.expr(f)?)
+                }
             }
             ExprKind::IntBin(op, a, b) => {
                 let (a, b) = (self.int_expr(a)?, self.int_expr(b)?);

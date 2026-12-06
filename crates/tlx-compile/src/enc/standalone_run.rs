@@ -27,6 +27,21 @@ const ST_INV_VIOLATED: i32 = 1;
 const ST_APROP_VIOLATED: i32 = 2;
 const ST_DEADLOCK: i32 = 3;
 const ST_FP_FULL: i32 = 4;
+const ST_MISS: i32 = 6;
+
+/// Outcome of attempting to execute a check via the standalone C binary.
+pub(super) enum StandaloneOutcome {
+    /// Complete verdict ready to return to the caller.
+    Done(Box<Report<EState>>),
+    /// The standalone C binary built and ran, then bailed out at runtime
+    /// (for example on a speculative layout miss or runtime error), or the
+    /// current un-widened layout could not emit standalone C yet. If the
+    /// fallback explorer widens the layout, standalone C may succeed on the
+    /// widened layout.
+    RuntimeFallback,
+    /// Not eligible or failed to build/spawn (do not retry standalone C).
+    Unavailable,
+}
 
 /// Whether the run-level options and model flags permit using the standalone C
 /// executable (checked before building `EncModel` so we can skip building a
@@ -53,7 +68,10 @@ pub(super) fn opts_eligible(base: &InterpModel, opts: &Options, settings: &Setti
     {
         return false;
     }
-    if opts.workers > 1 && base.needs_representative_order() {
+    if opts.workers > 1
+        && base.needs_representative_order()
+        && (!base.action_property_names().is_empty() || !base.constraint_exprs().is_empty() || !base.action_constraint_exprs().is_empty())
+    {
         return false;
     }
     let env = tlx_base::knobs::Env::process();
@@ -66,15 +84,38 @@ pub(super) fn opts_eligible(base: &InterpModel, opts: &Options, settings: &Setti
     true
 }
 
+/// Whether a large cold standalone C compile on an unclosed layout should first
+/// run a short Cranelift JIT warmup probe so early layout misses and sub-second
+/// runs do not pay a multi-second cold GCC compilation.
+pub(super) fn needs_cold_warmup(m: &EncModel, closed: bool, settings: &Settings) -> bool {
+    if closed || settings.jit == Jit::Off {
+        return false;
+    }
+    let Some(src) = m.standalone_src.as_deref() else {
+        return false;
+    };
+    if src.len() <= 100_000 {
+        return false;
+    }
+    let build_opts = BuildOptions::default();
+    let use_pgo = tlx_base::knobs::Env::process().flag("TLX_PGO");
+    tlx_native::build::cached_exe(src, &build_opts, use_pgo).is_none()
+}
+
 /// Try running `m` via its compiled whole-program standalone C executable.
 /// Returns `Some(Report)` on a complete verdict (`Ok`, safety violation,
 /// deadlock, or `FpSetFull`), or `None` to fall back transparently to
 /// `tlx_runtime::explore_from`.
-pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_announced: &mut bool) -> Option<Report<EState>> {
-    if !opts_eligible(&m.base, opts, settings) || m.value_store().is_some() {
-        return None;
+pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_announced: &mut bool) -> StandaloneOutcome {
+    if !opts_eligible(&m.base, opts, settings) {
+        return StandaloneOutcome::Unavailable;
     }
-    let src = m.standalone_src.as_deref()?;
+    if m.value_store().is_some() {
+        return StandaloneOutcome::RuntimeFallback;
+    }
+    let Some(src) = m.standalone_src.as_deref() else {
+        return StandaloneOutcome::RuntimeFallback;
+    };
     let build_opts = BuildOptions::default();
     let fp_cfg = opts.fp.within(opts.maxmem);
     let can_spill = !fp_cfg.fixed && opts.spill.enabled();
@@ -106,7 +147,7 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
             Ok(p) => p,
             Err(e) => {
                 tlx_base::diag::emit(tlx_base::diag::Topic::Compile, format_args!("standalone C PGO build failed: {e}"));
-                return None;
+                return StandaloneOutcome::Unavailable;
             }
         }
     } else {
@@ -114,7 +155,7 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
             Ok(p) => p,
             Err(e) => {
                 tlx_base::diag::emit(tlx_base::diag::Topic::Compile, format_args!("standalone C build failed: {e}"));
-                return None;
+                return StandaloneOutcome::Unavailable;
             }
         }
     };
@@ -146,8 +187,12 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
         cmd.args(["--progress-every-ms", &p.every.as_millis().max(1).to_string()]);
     }
 
-    let mut child = spawn_managed_child(&mut cmd).ok()?;
-    let stdout = child.take_stdout()?;
+    let Ok(mut child) = spawn_managed_child(&mut cmd) else {
+        return StandaloneOutcome::Unavailable;
+    };
+    let Some(stdout) = child.take_stdout() else {
+        return StandaloneOutcome::Unavailable;
+    };
     let reader = BufReader::new(stdout);
 
     let mut init_distinct_seen = 0u64;
@@ -221,18 +266,27 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
         }
     }
 
-    let exit = child.wait().ok()?;
+    let Ok(exit) = child.wait() else {
+        return StandaloneOutcome::Unavailable;
+    };
     if !exit.success() {
-        return None;
+        return StandaloneOutcome::Unavailable;
     }
-    let st = result_status?;
-    let vals = result_line?;
+    let Some(st) = result_status else {
+        return StandaloneOutcome::RuntimeFallback;
+    };
+    if st == ST_MISS {
+        return StandaloneOutcome::RuntimeFallback;
+    }
+    let Some(vals) = result_line else {
+        return StandaloneOutcome::RuntimeFallback;
+    };
     if !matches!(st, ST_OK | ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK | ST_FP_FULL) {
-        return None;
+        return StandaloneOutcome::RuntimeFallback;
     }
     let needs_trace = matches!(st, ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK);
     if needs_trace && (trace_err || trace_fps.is_empty()) {
-        return None;
+        return StandaloneOutcome::RuntimeFallback;
     }
 
     let in_init = vals[0] != 0;
@@ -247,11 +301,21 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
 
     let outcome = match st {
         ST_OK => Outcome::Ok,
-        ST_INV_VIOLATED => Outcome::InvariantViolated(m.invariant_names().get(viol_idx)?.clone()),
-        ST_APROP_VIOLATED => Outcome::ActionPropertyViolated(m.action_property_names().get(viol_idx)?.clone()),
+        ST_INV_VIOLATED => {
+            let Some(name) = m.invariant_names().get(viol_idx).cloned() else {
+                return StandaloneOutcome::RuntimeFallback;
+            };
+            Outcome::InvariantViolated(name)
+        }
+        ST_APROP_VIOLATED => {
+            let Some(name) = m.action_property_names().get(viol_idx).cloned() else {
+                return StandaloneOutcome::RuntimeFallback;
+            };
+            Outcome::ActionPropertyViolated(name)
+        }
         ST_DEADLOCK => Outcome::Deadlock,
         ST_FP_FULL => Outcome::FpSetFull { entries: fp_full_entries },
-        _ => return None,
+        _ => return StandaloneOutcome::RuntimeFallback,
     };
 
     let (trace, trace_note) = if matches!(st, ST_INV_VIOLATED | ST_APROP_VIOLATED | ST_DEADLOCK) && !trace_fps.is_empty() {
@@ -262,7 +326,7 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
 
     let stats = Stats { init_generated, init_distinct, generated, distinct, depth, left, outdegree: outdegree_from_counts(outdeg_counts) };
 
-    Some(Report {
+    StandaloneOutcome::Done(Box::new(Report {
         stats,
         outcome,
         trace,
@@ -276,5 +340,5 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
         live_error: None,
         live_atoms_ok: true,
         coverage: None,
-    })
+    }))
 }

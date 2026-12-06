@@ -30,7 +30,7 @@ mod diag;
 mod driver;
 mod escape;
 pub mod mixed;
-mod model;
+pub(crate) mod model;
 mod native;
 pub(crate) mod region_eq;
 mod speculate;

@@ -29,9 +29,51 @@ pub struct StandaloneSpec {
     pub n_aconstraints: usize,
     pub prio_count: usize,
     pub pure_invariants: bool,
-    /// Optional C definition of `static inline uint64_t tlx_state_fp(const uint64_t *s)`.
-    /// When `None`, uses `tlx_fp_words(s, TLX_WORDS)`.
+    /// Optional C definition of `tlx_state_fp(const uint64_t *s)` (when
+    /// `fp_fallible` is `false`) or `tlx_state_fp_checked(const uint64_t *s,
+    /// uint64_t *fp_out)` (when `fp_fallible` is `true`). When `None`, uses
+    /// `tlx_fp_words(s, TLX_WORDS)`.
     pub symmetry_fp_c: Option<String>,
+    pub fp_fallible: bool,
+    /// True when parallel multi-worker BFS must select the BFS-first
+    /// representative per fingerprint class (uncertified `VIEW` / `SYMMETRY`).
+    pub rep_order: bool,
+}
+
+/// Generate standalone C definitions for a pure-C `CompiledView` (`tlx_view_eval`).
+pub(crate) fn generate_compiled_view_c(
+    typing: &crate::types::Typing,
+    action: &crate::ir::ActionFn,
+    base_words: usize,
+    view_words: usize,
+) -> Option<String> {
+    let act = Some(action.clone());
+    let verified = crate::verify::enforce(crate::verify::Program::view(typing, std::slice::from_ref(&act))).ok()?;
+    let mut g = CGen::new(&verified);
+    g.sym_prefix = "v_";
+    g.action_id = None;
+    g.emit_fn = Some("tlx_view_emit");
+    let helper_funcs = g.functions();
+    let body = g.action(action, RegionCtx::Action).ok()?;
+    if g.regions.len() > 0 || body.contains("return TLX_UNSUPPORTED;") {
+        return None;
+    }
+    let ext_storage = typing.layout.words.max(1);
+    let mut out = String::with_capacity(g.statics.len() + helper_funcs.len() + body.len() + 512);
+    out.push_str(&g.statics);
+    out.push_str(&helper_funcs);
+    writeln!(out, "typedef struct {{ uint64_t *out; int emitted; }} tlx_view_ctx;").unwrap();
+    writeln!(
+        out,
+        "static inline int tlx_view_emit(tlx_view_ctx *w_, const uint64_t *s1) {{\n  if ({view_words}u > 0u) memcpy(w_->out, s1 + {base_words}u, {view_words}u * 8u);\n  w_->emitted = 1;\n  return 0;\n}}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "static int tlx_view_eval(const uint64_t *s0, uint64_t *view_out) {{\n  uint64_t s1[{ext_storage}];\n  memset(s1, 0, sizeof s1);\n  tlx_view_ctx vc_ = {{ view_out, 0 }};\n  tlx_view_ctx *w_ = &vc_;\n  (void)w_;\n{body}  return vc_.emitted == 1 ? TLX_OK : TLX_ERR;\n}}\n"
+    )
+    .unwrap();
+    Some(out)
 }
 
 /// If every state fits strictly inside `1..=28` bits of a single `uint64_t`
@@ -173,7 +215,7 @@ pub fn generate(verified: &crate::verify::Program<'_>, spec: &StandaloneSpec) ->
     }
 
     let has_sym = spec.symmetry_fp_c.is_some();
-    let bitset_bits = if has_sym { 0 } else { direct_bitset_bits(&g.ty.layout) };
+    let bitset_bits = if has_sym || spec.rep_order { 0 } else { direct_bitset_bits(&g.ty.layout) };
 
     let mut src = String::with_capacity(64 * 1024 + act_total_bytes + inv_total_bytes);
     src.push_str("#define _GNU_SOURCE\n");
@@ -197,7 +239,9 @@ pub fn generate(verified: &crate::verify::Program<'_>, spec: &StandaloneSpec) ->
     writeln!(src, "#define TLX_PRIO_COUNT {}u", spec.prio_count).unwrap();
     writeln!(src, "#define TLX_DIRECT_BITSET_BITS {bitset_bits}").unwrap();
     writeln!(src, "#define TLX_PURE_INVS {}", spec.pure_invariants as u32).unwrap();
-    writeln!(src, "#define TLX_HAS_SYMMETRY {}\n", has_sym as u32).unwrap();
+    writeln!(src, "#define TLX_HAS_SYMMETRY {}", has_sym as u32).unwrap();
+    writeln!(src, "#define TLX_FP_FALLIBLE {}", spec.fp_fallible as u32).unwrap();
+    writeln!(src, "#define TLX_REP_ORDER {}\n", spec.rep_order as u32).unwrap();
 
     // Runtime helpers & fingerprint function (identical to tlx_abi.h).
     src.push_str(RUNTIME);

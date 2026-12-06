@@ -882,6 +882,8 @@ fn to_val(x: Expr) -> Expr {
 fn to_bool(x: Expr) -> Expr {
     if x.ty == Ty::Bool {
         x
+    } else if let ExprKind::Fail(m) = &*x.kind {
+        Expr::new(Ty::Bool, ExprKind::Fail(m.clone()))
     } else {
         Expr::new(Ty::Bool, ExprKind::Convert(x))
     }

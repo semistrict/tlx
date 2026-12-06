@@ -165,7 +165,7 @@ fn prerun_shapes_inner(
     base.init_states_until(&mut |s| {
         if seen.insert(s.fp) {
             obs.state(&chooser, &s.vals);
-            if budget.walk_depth > 0 {
+            if budget.walk_depth > 0 || (budget.settle > 0 && inits.len() < 64) {
                 inits.push(s.clone());
             }
             queue.push_back(s);
@@ -183,9 +183,16 @@ fn prerun_shapes_inner(
     if budget.walk_depth > 0 || base.search_is_volatile() {
         threads = 1;
     }
-    let (states, rest, errored) = generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
+    let (states, rest, errored, frontier_sample) =
+        generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
     if !errored && budget.walk_depth > 0 {
         random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
+    } else if !errored && rest && budget.settle > 0 && !base.search_is_volatile() {
+        let seeds = if !frontier_sample.is_empty() { &frontier_sample } else { &inits };
+        if !seeds.is_empty() {
+            let walk_deadline = (Instant::now() + Duration::from_millis(60)).min(start + budget.time);
+            random_walks(base, seeds, 64, walk_deadline, constrain, &mut |v| obs.state(&chooser, v));
+        }
     }
     let settled = !errored && chooser.settled() && rest;
     Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
@@ -545,7 +552,7 @@ fn generation_bfs<'a>(
     obs: &mut Observed<'a>,
     (seen, mut frontier): (HashSet<u64>, Vec<State>),
     within: &(dyn Fn(usize) -> bool + Sync),
-) -> Result<(usize, bool, bool), ModelError> {
+) -> Result<(usize, bool, bool, Vec<State>), ModelError> {
     const SHARDS: usize = 64;
     let eager = threads <= 1;
     let mut shards: Vec<Mutex<HashSet<u64>>> = (0..SHARDS).map(|_| Mutex::new(HashSet::new())).collect();
@@ -660,18 +667,29 @@ fn generation_bfs<'a>(
             if n == 0 {
                 return Err(e);
             }
-            return Ok((n, false, true));
+            return Ok((n, false, true, Vec::new()));
         }
         if miss && !eager && chooser.settle > 0 {
             obs.chosen = Some(chooser.choose(&obs.watch));
         }
         // (A sequential queue also holds the states found before it stopped.)
         if unexpanded || (eager && halted && !next.is_empty()) {
-            return Ok((count.load(Ordering::Relaxed), true, false));
+            let sample_src = if !next.is_empty() { &next } else { &frontier };
+            return Ok((count.load(Ordering::Relaxed), true, false, sample_frontier(sample_src, 64)));
         }
         frontier = next;
     }
-    Ok((count.load(Ordering::Relaxed), !frontier.is_empty(), false))
+    let has_more = !frontier.is_empty();
+    let sample = if has_more { sample_frontier(&frontier, 64) } else { Vec::new() };
+    Ok((count.load(Ordering::Relaxed), has_more, false, sample))
+}
+
+fn sample_frontier(states: &[State], limit: usize) -> Vec<State> {
+    if states.len() <= limit {
+        return states.to_vec();
+    }
+    let step = states.len() / limit;
+    (0..limit).map(|i| states[i * step].clone()).collect()
 }
 
 /// The pre-run's result from what `w` observed in `states` distinct states

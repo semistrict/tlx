@@ -395,6 +395,7 @@ typedef struct {
   uint64_t *words;
   uint64_t *logs;
   uint32_t len;
+  uint64_t base_pos;
 } tlx_block;
 
 typedef struct {
@@ -572,7 +573,41 @@ typedef struct {
   uint32_t parent_idx;
   uint32_t skipped_after;
   uint8_t in_model;
+#if TLX_REP_ORDER
+  uint64_t parent_pos;
+  uint32_t edge_idx;
+#endif
 } tlx_ring_slot;
+
+#if TLX_REP_ORDER
+#define TLX_ORD_SHARDS 256u
+#define TLX_ORD_SHARD_MASK (TLX_ORD_SHARDS - 1u)
+
+typedef struct {
+  uint64_t fp;
+  uint64_t key;
+} tlx_ord_slot;
+
+typedef struct __attribute__((aligned(64))) {
+  pthread_mutex_t mu;
+  tlx_ord_slot *slots;
+  size_t cap;
+  size_t len;
+  int dirty;
+} tlx_ord_shard;
+
+typedef struct {
+  uint64_t fp;
+  uint64_t key;
+  uint64_t parent_log;
+} tlx_cand;
+
+typedef struct {
+  uint64_t key;
+  uint32_t wid;
+  uint32_t cidx;
+} tlx_win_ref;
+#endif
 
 /* --- Global engine state --- */
 
@@ -641,6 +676,24 @@ typedef struct tlx_worker {
   uint32_t cur_block_left;
   uint32_t viol_idx;
   uint64_t viol_log;
+#if TLX_REP_ORDER
+  uint64_t cur_parent_pos;
+  tlx_cand *cands;
+  size_t cand_len;
+  size_t cand_cap;
+  uint64_t *cand_words;
+  size_t cand_words_cap;
+  tlx_win_ref *wins;
+  size_t win_len;
+  size_t win_cap;
+  int ord_viol_status;
+  uint32_t ord_viol_idx;
+  uint64_t ord_viol_key;
+  uint64_t ord_viol_fp;
+  uint64_t ord_viol_plog;
+  uint64_t ord_dl_pos;
+  uint64_t ord_dl_log;
+#endif
 } tlx_worker;
 
 struct tlx_global {
@@ -706,6 +759,16 @@ struct tlx_global {
   /* Stats */
   uint64_t init_generated;
   uint64_t init_distinct;
+#if TLX_REP_ORDER
+  int rep_order;
+  tlx_ord_shard ord_shards[TLX_ORD_SHARDS];
+  size_t *ord_counts;
+  size_t ord_counts_cap;
+  tlx_win_ref *ord_sorted;
+  size_t ord_sorted_cap;
+  size_t ord_total_win;
+  size_t ord_chunk;
+#endif
 };
 
 static inline uint64_t tlx_now_ns(void) {
@@ -1549,6 +1612,7 @@ static __attribute__((noinline)) int tlx_worker_flush_out(tlx_worker *w) {
   b.words = w->out_words;
   b.logs = w->out_logs;
   b.len = w->out_len;
+  b.base_pos = 0;
   if (!tlx_list_push_block(&w->next_list, b)) return 0;
   w->out_words = NULL;
   w->out_logs = NULL;
@@ -1632,10 +1696,240 @@ static inline void tlx_count_skipped(tlx_worker *w) {
 
 /* --- Cross-state L1 Prefetch Ring --- */
 
+#if TLX_REP_ORDER
+/* Read-only FpSet membership check during parallel level expansion (table is
+ * immutable throughout expansion in rep_order mode). */
+static inline int tlx_ord_fp_contains(const tlx_table *t, uint64_t nfp) {
+  if (__builtin_expect(t->kind == TLX_FP_BUCKET64, 1)) {
+    const tlx_line64 *lines = (const tlx_line64 *)t->buf;
+    size_t mask = t->mask;
+    size_t cur = (size_t)nfp & mask;
+    for (size_t d = 0; d < t->lines; d++) {
+      const tlx_line64 *ln = &lines[cur];
+      for (uint32_t p = 0; p < 8u; p++) {
+        uint64_t v = ln->slots[p];
+        if (v == nfp) return 1;
+        if (v == 0) return 0;
+      }
+      cur = (cur + 1u) & mask;
+    }
+    return 0;
+  }
+  const tlx_line *lines = (const tlx_line *)t->buf;
+  size_t mask = t->mask;
+  size_t cur_line = (size_t)nfp & mask;
+  uint64_t q = nfp >> t->line_bits;
+  uint32_t q_lo = (uint32_t)q;
+  uint16_t q_hi = (uint16_t)(q >> 32);
+  for (size_t d_line = 0; d_line < t->lines; d_line++) {
+    const tlx_line *ln = &lines[cur_line];
+    int is_inline = (d_line < t->d_inline_max);
+    uint16_t want = is_inline ? (uint16_t)(((t->tag_base + (uint16_t)d_line) << t->q_hi_bits) | q_hi)
+                              : (uint16_t)((t->d_max_tag << t->q_hi_bits) | q_hi);
+    for (uint32_t pos = 0; pos < TLX_SLOTS_48; pos++) {
+      uint16_t x = tlx_hi_get_st(ln, pos);
+      if (x == TLX_EMPTY_HI) return 0;
+      if (x == want && (is_inline ? (ln->lo[pos] == q_lo) : (tlx_ovf_get(t->ovf, ln->lo[pos]) == nfp))) return 1;
+    }
+    cur_line = (cur_line + 1u) & mask;
+  }
+  return 0;
+}
+
+static inline int tlx_ord_shard_offer(tlx_global *g, tlx_ord_shard *sh, uint64_t nfp, uint64_t key) {
+  pthread_mutex_lock(&sh->mu);
+  if (!sh->slots) {
+    size_t cap = 1024u;
+    size_t bytes = cap * sizeof(tlx_ord_slot);
+    if (!tlx_mem_reserve(&g->alloc_bytes, g->maxmem, g->can_spill, bytes)) {
+      pthread_mutex_unlock(&sh->mu);
+      return -1;
+    }
+    sh->slots = (tlx_ord_slot *)calloc(cap, sizeof(tlx_ord_slot));
+    if (!sh->slots) {
+      __atomic_fetch_sub(&g->alloc_bytes, bytes, __ATOMIC_RELAXED);
+      pthread_mutex_unlock(&sh->mu);
+      return -1;
+    }
+    sh->cap = cap;
+  } else if ((sh->len + 1u) * 2u >= sh->cap) {
+    size_t ncap = sh->cap * 2u;
+    if (ncap > SIZE_MAX / sizeof(tlx_ord_slot)) {
+      pthread_mutex_unlock(&sh->mu);
+      return -1;
+    }
+    size_t nbytes = ncap * sizeof(tlx_ord_slot);
+    if (!tlx_mem_reserve(&g->alloc_bytes, g->maxmem, g->can_spill, nbytes)) {
+      pthread_mutex_unlock(&sh->mu);
+      return -1;
+    }
+    tlx_ord_slot *ns = (tlx_ord_slot *)calloc(ncap, sizeof(tlx_ord_slot));
+    if (!ns) {
+      __atomic_fetch_sub(&g->alloc_bytes, nbytes, __ATOMIC_RELAXED);
+      pthread_mutex_unlock(&sh->mu);
+      return -1;
+    }
+    size_t nmask = ncap - 1u;
+    for (size_t i = 0; i < sh->cap; i++) {
+      uint64_t ofp = sh->slots[i].fp;
+      if (ofp != 0) {
+        size_t p = (size_t)(ofp ^ (ofp >> 33)) & nmask;
+        while (ns[p].fp != 0) p = (p + 1u) & nmask;
+        ns[p] = sh->slots[i];
+      }
+    }
+    size_t obytes = sh->cap * sizeof(tlx_ord_slot);
+    free(sh->slots);
+    __atomic_fetch_sub(&g->alloc_bytes, obytes, __ATOMIC_RELAXED);
+    sh->slots = ns;
+    sh->cap = ncap;
+  }
+  size_t mask = sh->cap - 1u;
+  size_t p = (size_t)(nfp ^ (nfp >> 33)) & mask;
+  for (;;) {
+    uint64_t cur = sh->slots[p].fp;
+    if (cur == 0) {
+      sh->slots[p].fp = nfp;
+      sh->slots[p].key = key;
+      sh->len++;
+      sh->dirty = 1;
+      pthread_mutex_unlock(&sh->mu);
+      return 1;
+    }
+    if (cur == nfp) {
+      if (key < sh->slots[p].key) {
+        sh->slots[p].key = key;
+        pthread_mutex_unlock(&sh->mu);
+        return 1;
+      }
+      pthread_mutex_unlock(&sh->mu);
+      return 0;
+    }
+    p = (p + 1u) & mask;
+  }
+}
+
+static inline uint64_t tlx_ord_shard_best_key(const tlx_ord_shard *sh, uint64_t nfp) {
+  size_t mask = sh->cap - 1u;
+  size_t p = (size_t)(nfp ^ (nfp >> 33)) & mask;
+  for (;;) {
+    if (sh->slots[p].fp == nfp) return sh->slots[p].key;
+    p = (p + 1u) & mask;
+  }
+}
+
+static void tlx_ord_shard_clear(tlx_global *g, tlx_ord_shard *sh) {
+  if (!sh->dirty) return;
+  if (sh->cap > 65536u) {
+    size_t obytes = sh->cap * sizeof(tlx_ord_slot);
+    free(sh->slots);
+    __atomic_fetch_sub(&g->alloc_bytes, obytes, __ATOMIC_RELAXED);
+    sh->slots = NULL;
+    sh->cap = 0;
+  } else if (sh->slots) {
+    memset(sh->slots, 0, sh->cap * sizeof(tlx_ord_slot));
+  }
+  sh->len = 0;
+  sh->dirty = 0;
+}
+
+static __attribute__((noinline)) int tlx_worker_grow_cands(tlx_worker *w) {
+  tlx_global *g = w->g;
+  size_t nc = w->cand_cap ? w->cand_cap * 2u : 256u;
+  size_t c_elem = sizeof(tlx_cand);
+  size_t w_elem = (size_t)TLX_WORD_STORAGE * sizeof(uint64_t);
+  if (nc > SIZE_MAX / (c_elem + w_elem)) return 0;
+  size_t c_delta = (nc - w->cand_cap) * c_elem;
+  size_t w_delta = (nc - w->cand_words_cap) * w_elem;
+  if (!tlx_mem_reserve(&g->alloc_bytes, g->maxmem, g->can_spill, c_delta + w_delta)) return 0;
+  tlx_cand *ncands = (tlx_cand *)realloc(w->cands, nc * c_elem);
+  if (!ncands) {
+    __atomic_fetch_sub(&g->alloc_bytes, c_delta + w_delta, __ATOMIC_RELAXED);
+    return 0;
+  }
+  w->cands = ncands;
+  uint64_t *nwords = (uint64_t *)realloc(w->cand_words, nc * w_elem);
+  if (!nwords) {
+    w->cand_cap = nc;
+    __atomic_fetch_sub(&g->alloc_bytes, w_delta, __ATOMIC_RELAXED);
+    return 0;
+  }
+  w->cand_words = nwords;
+  w->cand_cap = nc;
+  w->cand_words_cap = nc;
+  return 1;
+}
+
+static inline int tlx_worker_push_cand(tlx_worker *w, uint64_t fp, uint64_t key, uint64_t parent_log, const uint64_t *words) {
+  if (__builtin_expect(w->cand_len == w->cand_cap, 0)) {
+    if (!tlx_worker_grow_cands(w)) return 0;
+  }
+  size_t idx = w->cand_len++;
+  w->cands[idx].fp = fp;
+  w->cands[idx].key = key;
+  w->cands[idx].parent_log = parent_log;
+  if (TLX_WORDS > 0) {
+    memcpy(w->cand_words + idx * TLX_WORD_STORAGE, words, (size_t)TLX_WORDS * sizeof(uint64_t));
+  }
+  return 1;
+}
+
+static inline int tlx_worker_push_win(tlx_worker *w, uint64_t key, uint32_t cidx) {
+  if (__builtin_expect(w->win_len == w->win_cap, 0)) {
+    tlx_global *g = w->g;
+    size_t nc = w->win_cap ? w->win_cap * 2u : 256u;
+    if (nc > SIZE_MAX / sizeof(tlx_win_ref)) return 0;
+    size_t delta = (nc - w->win_cap) * sizeof(tlx_win_ref);
+    if (!tlx_mem_reserve(&g->alloc_bytes, g->maxmem, g->can_spill, delta)) return 0;
+    tlx_win_ref *nw = (tlx_win_ref *)realloc(w->wins, nc * sizeof(tlx_win_ref));
+    if (!nw) {
+      __atomic_fetch_sub(&g->alloc_bytes, delta, __ATOMIC_RELAXED);
+      return 0;
+    }
+    w->wins = nw;
+    w->win_cap = nc;
+  }
+  size_t idx = w->win_len++;
+  w->wins[idx].key = key;
+  w->wins[idx].wid = w->me;
+  w->wins[idx].cidx = cidx;
+  return 1;
+}
+#endif
+
 static inline int tlx_ring_pop_one(tlx_worker *w) {
   tlx_ring_slot *sl = &w->ring[w->ring_head & TLX_RING_MASK];
   w->ring_head++;
   tlx_stat_inc(&w->generated);
+
+#if TLX_REP_ORDER
+  if (w->g->rep_order) {
+    tlx_global *g = w->g;
+    uint64_t nfp = tlx_norm_fp(sl->fp);
+    if (tlx_ord_fp_contains(&g->table, nfp)) {
+      if (w->seen_cache) tlx_seen_put(w, nfp);
+    } else {
+      if (__builtin_expect(sl->parent_pos >= (1ULL << 40) || sl->edge_idx >= (1u << 24), 0)) {
+        return tlx_latch_or_stop(w, TLX_ST_FALLBACK, 0u, TLX_NO_PARENT, sl->parent_idx);
+      }
+      uint64_t key = (sl->parent_pos << 24) | (uint64_t)sl->edge_idx;
+      tlx_ord_shard *sh = &g->ord_shards[(nfp >> 8) & TLX_ORD_SHARD_MASK];
+      int r = tlx_ord_shard_offer(g, sh, nfp, key);
+      if (__builtin_expect(r < 0, 0)) {
+        return tlx_latch_or_stop(w, TLX_ST_FALLBACK, 0u, TLX_NO_PARENT, sl->parent_idx);
+      }
+      if (r == 1) {
+        if (__builtin_expect(!tlx_worker_push_cand(w, sl->fp, key, sl->parent_log, sl->words), 0)) {
+          return tlx_latch_or_stop(w, TLX_ST_FALLBACK, 0u, TLX_NO_PARENT, sl->parent_idx);
+        }
+      }
+    }
+    if (sl->skipped_after) {
+      tlx_stat_add(&w->generated, sl->skipped_after);
+    }
+    return 1;
+  }
+#endif
 
   int is_new = 1;
   uint64_t real_fp = sl->fp;
@@ -1646,13 +1940,17 @@ static inline int tlx_ring_pop_one(tlx_worker *w) {
       return 0;
     }
     is_new = ins;
+#if !TLX_FP_FALLIBLE
     if (TLX_DIRECT_BITSET_BITS > 0 && w->g->table.kind == TLX_FP_BITSET && is_new) {
       real_fp = tlx_state_fp(sl->words);
     }
+#endif
   } else {
+#if !TLX_FP_FALLIBLE
     if (TLX_DIRECT_BITSET_BITS > 0 && w->g->table.kind == TLX_FP_BITSET) {
       real_fp = tlx_state_fp(sl->words);
     }
+#endif
 #if TLX_PURE_INVS && !TLX_HAS_SYMMETRY
     if (real_fp != 0 && w->checked_outside &&
         w->checked_outside[real_fp & (TLX_CHECKED_OUTSIDE_SLOTS - 1u)] == real_fp) {
@@ -1706,9 +2004,11 @@ static inline int tlx_ring_pop_one(tlx_worker *w) {
     if (__builtin_expect(ap_rc != 1, 0)) {
       if (ap_rc == 0) {
         if (child_log == TLX_NO_PARENT) {
+#if !TLX_FP_FALLIBLE
           if (TLX_DIRECT_BITSET_BITS > 0 && w->g->table.kind == TLX_FP_BITSET) {
             real_fp = tlx_state_fp(sl->words);
           }
+#endif
           tlx_global *g = w->g;
           child_log = tlx_tracelog_push(&w->log, &g->alloc_bytes, g->maxmem, g->can_spill, w->me, sl->parent_log, real_fp);
           if (__builtin_expect(child_log == TLX_LOG_ERR, 0)) {
@@ -1770,6 +2070,32 @@ static inline int tlx_ring_push(tlx_worker *w, const uint64_t *s1) {
   }
 #endif
   uint64_t fp;
+#if TLX_FP_FALLIBLE
+  {
+    int fp_rc_ = tlx_state_fp_checked(s1, &fp);
+    if (__builtin_expect(fp_rc_ < 0, 0)) {
+      w->pending_viol_status = 0;
+      tlx_record_outcome(w->g, fp_rc_ == TLX_MISS ? TLX_ST_MISS : TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+      w->local_status = -1;
+      return 0;
+    }
+  }
+#if TLX_N_APROPS == 0
+  if (in_model && w->seen_cache) {
+    uint64_t nfp = tlx_norm_fp(fp);
+    if (__builtin_expect(tlx_seen_hit(w->seen_cache, nfp), 1)) {
+      tlx_count_skipped(w);
+      w->cur_parent_gen++;
+      return 1;
+    }
+#if TLX_REP_ORDER
+    if (!w->g->rep_order) tlx_seen_put(w, nfp);
+#else
+    tlx_seen_put(w, nfp);
+#endif
+  }
+#endif
+#else
   if (TLX_DIRECT_BITSET_BITS > 0 && w->g->table.kind == TLX_FP_BITSET) {
     fp = s1[0];
   } else {
@@ -1782,10 +2108,15 @@ static inline int tlx_ring_push(tlx_worker *w, const uint64_t *s1) {
         w->cur_parent_gen++;
         return 1;
       }
+#if TLX_REP_ORDER
+      if (!w->g->rep_order) tlx_seen_put(w, nfp);
+#else
       tlx_seen_put(w, nfp);
+#endif
     }
 #endif
   }
+#endif
   if (__builtin_expect(w->ring_tail - w->ring_head == TLX_RING_CAP, 0)) {
     if (!tlx_ring_pop_one(w)) return 0;
     if (__builtin_expect(w->pending_viol_status != 0, 0)) return 1;
@@ -1802,6 +2133,10 @@ static inline int tlx_ring_push(tlx_worker *w, const uint64_t *s1) {
   sl->parent_idx = w->cur_si;
   sl->skipped_after = 0;
   sl->in_model = (uint8_t)in_model;
+#if TLX_REP_ORDER
+  sl->parent_pos = w->cur_parent_pos;
+  sl->edge_idx = w->cur_parent_gen;
+#endif
   w->ring_tail++;
   w->cur_parent_gen++;
   return 1;

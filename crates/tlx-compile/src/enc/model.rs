@@ -42,7 +42,7 @@ mod sem;
 mod sym_view;
 mod symmetry;
 mod tier;
-mod view;
+pub(crate) mod view;
 mod view_shape;
 mod words;
 
@@ -454,12 +454,24 @@ impl EncModel {
             && !layout.vars.iter().any(tlx_layout::layout::has_ref)
             && !sem.as_ref().is_some_and(|s| s.state_needs_canonical(&layout))
         {
-            let standalone_fp_ok: Option<Option<String>> = match &fp {
-                Fingerprint::Words => Some(None),
-                Fingerprint::Symmetry { engine, order, check_tlc_errors: false } => engine.standalone_fp_c(&base, order, &layout).map(Some),
+            let standalone_fp_ok: Option<(Option<String>, bool)> = match &fp {
+                Fingerprint::Words => Some((None, false)),
+                Fingerprint::Symmetry { engine, order, check_tlc_errors: false } => {
+                    engine.standalone_fp_c(&base, order, &layout).map(|c| (Some(c), false))
+                }
+                Fingerprint::View(view) if sem.is_none() => view.standalone_fp_c(None, &layout).map(|(c, f)| (Some(c), f)),
+                Fingerprint::SymView { engine, order, view } if sem.is_none() => engine
+                    .standalone_sym_view_group(&base, &layout)
+                    .and_then(|(group, visit)| view.standalone_fp_c(Some((&group, &visit, order)), &layout))
+                    .map(|(c, f)| (Some(c), f)),
                 _ => None,
             };
-            standalone_fp_ok.and_then(|symmetry_fp_c| {
+            let rep_order = base.needs_representative_order();
+            let rep_order_ok = !rep_order
+                || (base.action_property_names().is_empty()
+                    && base.constraint_exprs().is_empty()
+                    && base.action_constraint_exprs().is_empty());
+            standalone_fp_ok.filter(|_| rep_order_ok).and_then(|(symmetry_fp_c, fp_fallible)| {
                 verified.as_ref().ok().and_then(|v| {
                     let spec = crate::cgen::standalone::StandaloneSpec {
                         n_user_invs: base.invariant_names().len().min(invariants.len()),
@@ -471,6 +483,8 @@ impl EncModel {
                         prio_count: base.tau_action_count(),
                         pure_invariants,
                         symmetry_fp_c,
+                        fp_fallible,
+                        rep_order,
                     };
                     crate::cgen::standalone::generate(v, &spec)
                 })

@@ -136,6 +136,10 @@ pub struct CGen<'a> {
     /// Override `Stmt::Emit` call target for standalone whole-program C generation
     /// (e.g. `Some("tlx_init_emit")` or `Some("tlx_emit_direct")` instead of `h->emit`).
     pub(super) emit_fn: Option<&'static str>,
+    /// Optional prefix for file-scope static arrays and helper functions (`fn_i`)
+    /// so a secondary translation unit (e.g. standalone `CompiledView`) can share
+    /// the same C file without symbol collisions.
+    pub(super) sym_prefix: &'static str,
 }
 
 /// C name of an IR temporary.
@@ -177,6 +181,7 @@ impl<'a> CGen<'a> {
             refops: None,
             action_id: None,
             emit_fn: None,
+            sym_prefix: "",
         }
     }
 
@@ -430,7 +435,7 @@ impl<'a> CGen<'a> {
             Ty::Enc(_) => "uint64_t *out_".to_string(),
             Ty::Val => return no("boxed result"),
         });
-        Ok(format!("static int fn_{i}({})", parts.join(", ")))
+        Ok(format!("static int {}fn_{i}({})", self.sym_prefix, parts.join(", ")))
     }
 
     /// Definition of compiled function `i`.
@@ -617,7 +622,8 @@ impl<'a> CGen<'a> {
         if let Some(existing) = self.static_arr_dedup.get(&key) {
             return existing.clone();
         }
-        let name = format!("{prefix}{}", self.fresh_static());
+        let id = self.fresh_static();
+        let name = format!("{}{prefix}{id}", self.sym_prefix);
         let init = if items.is_empty() { empty.to_string() } else { items.join(", ") };
         writeln!(self.statics, "static const {cty} {name}[{}] = {{{init}}};", items.len().max(1)).unwrap();
         self.static_arr_dedup.insert(key.clone(), name.clone());
@@ -631,7 +637,8 @@ impl<'a> CGen<'a> {
         if let Some(existing) = self.static_u64_dedup.get(&key) {
             return existing.clone();
         }
-        let name = format!("k{}", self.fresh_static());
+        let id = self.fresh_static();
+        let name = format!("{}k{id}", self.sym_prefix);
         let init = if w.is_empty() { "0".to_string() } else { w.iter().map(|x| format!("{x}ULL")).collect::<Vec<_>>().join(", ") };
         writeln!(self.statics, "static const uint64_t {name}[{}] = {{{init}}};", w.len().max(1)).unwrap();
         self.static_u64_dedup.insert(key.clone(), name.clone());
