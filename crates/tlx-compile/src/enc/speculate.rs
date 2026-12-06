@@ -186,12 +186,13 @@ fn prerun_shapes_inner(
     let (states, rest, errored, frontier_sample) =
         generation_bfs(base, threads, constrain, &chooser, &mut obs, (seen, queue.into()), &within)?;
     if !errored && budget.walk_depth > 0 {
-        random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
-    } else if !errored && rest && budget.settle > 0 && !base.search_is_volatile() {
+        random_walks(base, &inits, budget.walk_depth, start + budget.time, usize::MAX, constrain, &mut |v| obs.state(&chooser, v));
+    } else if !errored && rest && budget.settle > 0 && !base.search_is_volatile() && budget.states > states {
         let seeds = if !frontier_sample.is_empty() { &frontier_sample } else { &inits };
         if !seeds.is_empty() {
             let walk_deadline = (Instant::now() + Duration::from_millis(60)).min(start + budget.time);
-            random_walks(base, seeds, 64, walk_deadline, constrain, &mut |v| obs.state(&chooser, v));
+            let max_obs = budget.states - states;
+            random_walks(base, seeds, 64, walk_deadline, max_obs, constrain, &mut |v| obs.state(&chooser, v));
         }
     }
     let settled = !errored && chooser.settled() && rest;
@@ -816,6 +817,7 @@ fn random_walks(
     inits: &[State],
     depth: u32,
     deadline: Instant,
+    max_obs: usize,
     constrain: bool,
     observe: &mut dyn FnMut(&[Value]) -> bool,
 ) {
@@ -823,29 +825,48 @@ fn random_walks(
     let mut last_change = start;
     let mut rng = tlx_base::rng::SplitMix64::new(0x2545_f491_4f6c_dd1d);
     let mut below = |n: usize| rng.below(n);
-    while !inits.is_empty() && Instant::now() < deadline {
+    let mut total_obs = 0usize;
+    while !inits.is_empty() && total_obs < max_obs && Instant::now() < deadline {
         let mut s = inits[below(inits.len())].clone();
         for _ in 0..depth {
+            if total_obs >= max_obs || Instant::now() >= deadline || base.stop_requested() {
+                break;
+            }
             if constrain && base.has_constraints() && !matches!(base.constraint(&s), Ok(true)) {
                 break;
             }
-            let mut next = Vec::new();
+            let mut chosen: Option<State> = None;
+            let mut valid = 0usize;
+            let mut budget_hit = false;
             let r = base.successors(&s, &mut |t, _| {
+                total_obs += 1;
                 if observe(&t.vals) {
                     last_change = process_cpu();
                 }
                 if !constrain || !base.has_action_constraints() || matches!(base.action_constraint(&s, &t), Ok(true)) {
-                    next.push(t);
+                    valid += 1;
+                    if valid == 1 || below(valid) == 0 {
+                        chosen = Some(t);
+                    }
+                }
+                if total_obs >= max_obs || (total_obs.is_multiple_of(64) && (Instant::now() >= deadline || base.stop_requested())) {
+                    budget_hit = true;
+                    return false;
                 }
                 true
             });
-            if r.is_err() || next.is_empty() || Instant::now() >= deadline {
+            let Some(next_state) = chosen else {
+                break;
+            };
+            if r.is_err() || budget_hit || Instant::now() >= deadline {
                 break;
             }
-            s = next.swap_remove(below(next.len()));
+            s = next_state;
         }
         let now = process_cpu();
-        if base.stop_requested() || now.saturating_sub(last_change) > now.saturating_sub(start).div_f64(2.0).max(Duration::from_millis(50))
+        if total_obs >= max_obs
+            || base.stop_requested()
+            || now.saturating_sub(last_change) > now.saturating_sub(start).div_f64(2.0).max(Duration::from_millis(50))
         {
             return;
         }

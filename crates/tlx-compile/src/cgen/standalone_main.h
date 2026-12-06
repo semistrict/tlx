@@ -218,7 +218,7 @@ static void tlx_ord_phase_a(tlx_worker *w) {
     uint64_t nfp = tlx_norm_fp(c->fp);
     const tlx_ord_shard *sh = &g->ord_shards[(nfp >> 8) & TLX_ORD_SHARD_MASK];
     if (tlx_ord_shard_best_key(sh, nfp) != c->key) continue;
-    if (!tlx_worker_push_win(w, c->key, (uint32_t)ci)) {
+    if (ci > (size_t)UINT32_MAX || !tlx_worker_push_win(w, c->key, (uint32_t)ci)) {
       tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
       return;
     }
@@ -275,27 +275,21 @@ static void tlx_level_install_ord(tlx_global *g) {
     total_win += w->win_len;
   }
 
-  if (best_dl_pos != UINT64_MAX && (best_viol_key == UINT64_MAX || (best_dl_pos << 24) <= best_viol_key)) {
-    tlx_record_outcome(g, TLX_ST_DEADLOCK, 0, 0, best_dl_log);
-    __atomic_store_n(&g->all_done, 1, __ATOMIC_RELEASE);
-    return;
-  }
-  if (best_viol_key != UINT64_MAX) {
-    uint64_t vlog = tlx_tracelog_push(&g->workers[0].log, &g->alloc_bytes, g->maxmem, g->can_spill, 0, best_viol_plog, best_viol_fp);
-    if (vlog == TLX_LOG_ERR) {
-      tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
-    } else {
-      g->workers[0].distinct_added += 1;
-      uint32_t nd = g->cur_depth + 1;
-      if (nd > g->workers[0].max_depth) tlx_stat_set_u32(&g->workers[0].max_depth, nd);
-      tlx_record_outcome(g, TLX_ST_INV_VIOLATED, 0, best_viol_idx, vlog);
-    }
-    __atomic_store_n(&g->all_done, 1, __ATOMIC_RELEASE);
-    return;
-  }
+  int has_dl = (best_dl_pos != UINT64_MAX);
+  int has_viol = (best_viol_key != UINT64_MAX);
+  int dl_first = has_dl && (!has_viol || (best_dl_pos << 24) <= best_viol_key);
+  int early_stop = has_dl || has_viol;
 
   uint64_t cur_n = g->cur_level_states;
   if (total_win == 0) {
+    if (dl_first) {
+      g->workers[0].outdegree[0] += best_dl_pos + 1u;
+      if (cur_n > best_dl_pos + 1u) g->workers[0].cur_block_left += cur_n - (best_dl_pos + 1u);
+      tlx_record_outcome(g, TLX_ST_DEADLOCK, 0, 0, best_dl_log);
+      g->ord_total_win = 0;
+      __atomic_store_n(&g->all_done, 1, __ATOMIC_RELEASE);
+      return;
+    }
     g->workers[0].outdegree[0] += cur_n;
     for (uint32_t s = 0; s < TLX_ORD_SHARDS; s++) tlx_ord_shard_clear(g, &g->ord_shards[s]);
     for (uint32_t i = 0; i < g->n_workers; i++) {
@@ -374,8 +368,6 @@ static void tlx_level_install_ord(tlx_global *g) {
     }
   }
   for (uint64_t p = 0; p < cur_n; p++) {
-    size_t deg = g->ord_counts[p + 1u];
-    g->workers[0].outdegree[deg < 31u ? deg : 31u]++;
     g->ord_counts[p + 1u] += g->ord_counts[p];
   }
   for (uint32_t i = 0; i < g->n_workers; i++) {
@@ -401,11 +393,30 @@ static void tlx_level_install_ord(tlx_global *g) {
     lo = hi;
   }
 
+  /* Determine the exact BFS prefix to admit before any deadlock or invariant violation. */
+  size_t prefix_len = total_win;
+  size_t admit_len = total_win;
+  if (early_stop) {
+    if (dl_first) {
+      prefix_len = (best_dl_pos == 0) ? 0u : g->ord_counts[best_dl_pos - 1u];
+      admit_len = prefix_len;
+    } else {
+      uint64_t vp = best_viol_key >> 24;
+      size_t v_lo = (vp == 0) ? 0u : g->ord_counts[vp - 1u];
+      size_t v_hi = g->ord_counts[vp];
+      prefix_len = v_lo;
+      while (prefix_len < v_hi && g->ord_sorted[prefix_len].key < best_viol_key) {
+        prefix_len++;
+      }
+      admit_len = prefix_len + 1u;
+    }
+  }
+
   /* Pre-grow FpSet single-threaded if needed so parallel Phase C inserts cannot overflow. */
   {
     int saved_st = g->single_threaded;
     g->single_threaded = 1;
-    while (g->table.n < g->fp_limit && g->fp_count + (uint64_t)total_win >= g->table.high_at) {
+    while (g->table.n < g->fp_limit && g->fp_count + (uint64_t)admit_len >= g->table.high_at) {
       size_t prev_n = g->table.n;
       g->grow_req = 1;
       tlx_sp_park(g);
@@ -418,11 +429,73 @@ static void tlx_level_install_ord(tlx_global *g) {
     __atomic_store_n(&g->all_done, 1, __ATOMIC_RELEASE);
     return;
   }
-  if (g->fp_count + (uint64_t)total_win >= g->table.hard_at) {
+
+  /* Capacity check precedes deadlock / invariant verdict so an inadmissible winner
+   * cannot decide the outcome, and reaching hard_at exactly is admitted. */
+  uint64_t room = (g->table.hard_at > g->fp_count) ? (g->table.hard_at - g->fp_count) : 0;
+  if ((uint64_t)admit_len > room) {
+    size_t fit = (size_t)room;
+    uint64_t full_p = g->ord_sorted[fit].key >> 24;
+    for (uint64_t p = 0; p < full_p; p++) {
+      size_t deg = g->ord_counts[p] - (p > 0 ? g->ord_counts[p - 1u] : 0u);
+      g->workers[0].outdegree[deg < 31u ? deg : 31u]++;
+    }
+    if (fit > 0) {
+      g->fp_count += (uint64_t)fit;
+      tlx_stat_add(&g->workers[0].distinct_added, (uint64_t)fit);
+      tlx_stat_add(&g->workers[0].next_count, (uint64_t)fit);
+      uint32_t nd = g->cur_depth + 1u;
+      if (nd > g->workers[0].max_depth) tlx_stat_set_u32(&g->workers[0].max_depth, nd);
+    }
+    if (cur_n > full_p + 1u) g->workers[0].cur_block_left += cur_n - (full_p + 1u);
     tlx_record_outcome(g, g->fp_fixed ? TLX_ST_FP_FULL : TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
     g->ord_total_win = 0;
     __atomic_store_n(&g->all_done, 1, __ATOMIC_RELEASE);
     return;
+  }
+
+  if (early_stop) {
+    uint64_t stop_p = dl_first ? best_dl_pos : (best_viol_key >> 24);
+    if (dl_first) {
+      for (uint64_t p = 0; p <= stop_p; p++) {
+        size_t deg = g->ord_counts[p] - (p > 0 ? g->ord_counts[p - 1u] : 0u);
+        g->workers[0].outdegree[deg < 31u ? deg : 31u]++;
+      }
+      if (prefix_len > 0) {
+        g->fp_count += (uint64_t)prefix_len;
+        tlx_stat_add(&g->workers[0].distinct_added, (uint64_t)prefix_len);
+        tlx_stat_add(&g->workers[0].next_count, (uint64_t)prefix_len);
+        uint32_t nd = g->cur_depth + 1u;
+        if (nd > g->workers[0].max_depth) tlx_stat_set_u32(&g->workers[0].max_depth, nd);
+      }
+      if (cur_n > stop_p + 1u) g->workers[0].cur_block_left += cur_n - (stop_p + 1u);
+      tlx_record_outcome(g, TLX_ST_DEADLOCK, 0, 0, best_dl_log);
+    } else {
+      uint64_t vlog = tlx_tracelog_push(&g->workers[0].log, &g->alloc_bytes, g->maxmem, g->can_spill, 0, best_viol_plog, best_viol_fp);
+      if (vlog == TLX_LOG_ERR) {
+        tlx_record_outcome(g, TLX_ST_FALLBACK, 0, 0, TLX_NO_PARENT);
+      } else {
+        for (uint64_t p = 0; p < stop_p; p++) {
+          size_t deg = g->ord_counts[p] - (p > 0 ? g->ord_counts[p - 1u] : 0u);
+          g->workers[0].outdegree[deg < 31u ? deg : 31u]++;
+        }
+        g->fp_count += (uint64_t)admit_len;
+        tlx_stat_add(&g->workers[0].distinct_added, (uint64_t)admit_len);
+        if (prefix_len > 0) tlx_stat_add(&g->workers[0].next_count, (uint64_t)prefix_len);
+        if (cur_n > stop_p + 1u) g->workers[0].cur_block_left += cur_n - (stop_p + 1u);
+        uint32_t nd = g->cur_depth + 1u;
+        if (nd > g->workers[0].max_depth) tlx_stat_set_u32(&g->workers[0].max_depth, nd);
+        tlx_record_outcome(g, TLX_ST_INV_VIOLATED, 0, best_viol_idx, vlog);
+      }
+    }
+    g->ord_total_win = 0;
+    __atomic_store_n(&g->all_done, 1, __ATOMIC_RELEASE);
+    return;
+  }
+
+  for (uint64_t p = 0; p < cur_n; p++) {
+    size_t deg = g->ord_counts[p] - (p > 0 ? g->ord_counts[p - 1u] : 0u);
+    g->workers[0].outdegree[deg < 31u ? deg : 31u]++;
   }
 
   /* Recycle old current-level slabs before parallel Phase C populates next_list. */
@@ -858,7 +931,7 @@ int main(int argc, char **argv) {
     if (bbytes <= g.maxmem / 4) use_bitset = 1;
   }
 #endif
-  if (!tlx_table_init(&g.table, fp_init, use_bitset, g.maxmem, g.can_spill, &g.alloc_bytes, 0)) {
+  if (!tlx_table_init(&g.table, fp_init, use_bitset, g.maxmem, !g.fp_fixed && g.can_spill, &g.alloc_bytes, 0)) {
     fprintf(stdout, "R %d 0 0 0 0 0 0 0 0 0\n", TLX_ST_FALLBACK);
     fflush(stdout);
     goto destroy_sync;

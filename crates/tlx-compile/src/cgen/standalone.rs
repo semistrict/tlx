@@ -19,6 +19,10 @@ use crate::enc::mixed::RegionCtx;
 const STANDALONE_CORE: &str = include_str!("standalone_core.h");
 const STANDALONE_MAIN: &str = include_str!("standalone_main.h");
 
+/// Static byte size of the shared C runtime headers copied into every
+/// standalone executable (used to measure model-specific generated C size).
+pub(crate) const BASE_HEADER_BYTES: usize = RUNTIME.len() + STANDALONE_CORE.len() + STANDALONE_MAIN.len();
+
 /// Spec-level metadata needed to specialize the standalone C BFS engine.
 pub struct StandaloneSpec {
     pub n_user_invs: usize,

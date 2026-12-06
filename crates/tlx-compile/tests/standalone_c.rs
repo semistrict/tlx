@@ -8,26 +8,40 @@ use std::sync::Arc;
 use tlx_compile::enc::check;
 use tlx_runtime::fpset::FpConfig;
 use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
-use tlx_runtime::{explore, Options, Outcome};
+use tlx_runtime::{explore, Model, Options, Outcome};
 use tlx_testkit::spec::load;
 
 fn compare_with_interp_expect(src: &str, cfg: &str, opts: Options, expect_standalone: bool) -> tlx_compile::enc::EncModel {
     let base = Arc::new(load(src, cfg));
-    let want = explore(base.as_ref(), &opts);
     let (m, got) = check(base.clone(), &opts, 4).expect("compiled check");
     if expect_standalone {
         assert!(m.standalone_src().is_some(), "expected standalone C source to be generated");
+        assert!(m.standalone_executed(), "expected standalone C executable to execute and produce the report");
     }
+    let rep_order = m.standalone_src().is_some_and(|s| s.contains("#define TLX_REP_ORDER 1"));
+    // Under TLX_REP_ORDER, standalone C produces the exact 1-worker BFS prefix
+    // even with multiple workers (more deterministic than parallel tlx_runtime::Order
+    // on early stops), so compare against the 1-worker interpreter oracle.
+    let oracle_opts = if rep_order { Options { workers: 1, ..opts.clone() } } else { opts.clone() };
+    let want = explore(base.as_ref(), &oracle_opts);
     assert_eq!(got.outcome, want.outcome, "outcome mismatch");
     assert_eq!(got.stats.distinct, want.stats.distinct, "distinct mismatch");
     assert_eq!(got.stats.depth, want.stats.depth, "depth mismatch");
-    if opts.workers <= 1 {
+    assert_eq!(got.stats.init_generated, want.stats.init_generated, "init_generated mismatch");
+    assert_eq!(got.stats.init_distinct, want.stats.init_distinct, "init_distinct mismatch");
+    if opts.workers <= 1 || matches!(want.outcome, Outcome::Ok) {
         assert_eq!(got.stats.generated, want.stats.generated, "generated mismatch");
-        assert_eq!(got.stats.init_generated, want.stats.init_generated, "init_generated mismatch");
-        assert_eq!(got.stats.init_distinct, want.stats.init_distinct, "init_distinct mismatch");
         assert_eq!(got.stats.left, want.stats.left, "left mismatch");
+    } else if rep_order {
+        assert_eq!(got.stats.left, want.stats.left, "ordered left mismatch");
     }
-    assert_eq!(got.trace.len(), want.trace.len(), "trace length mismatch");
+    if opts.workers <= 1 || rep_order {
+        let got_states: Vec<_> = got.trace.iter().map(|s| (s.action, m.state_values(&s.state))).collect();
+        let want_states: Vec<_> = want.trace.iter().map(|s| (s.action, base.state_values(&s.state))).collect();
+        assert_eq!(got_states, want_states, "trace states mismatch");
+    } else {
+        assert_eq!(got.trace.len(), want.trace.len(), "trace length mismatch");
+    }
     m
 }
 
@@ -383,5 +397,145 @@ Inv ==
         union_empty_src,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         Options { workers: 2, check_deadlock: false, ..Default::default() },
+    );
+
+    // 3. Non-total LET binding whose shape is Set { Never, 0 } must NOT be erased by empty-domain folding.
+    let err_let_src = r#"
+---- MODULE NonTotalEmptyLet ----
+EXTENDS Integers
+VARIABLES f, k
+Init == f = [i \in {1} |-> {}] /\ k = 1
+Next == k = 1 /\ k' = 2 /\ f' = f
+Inv == LET S == f[k] IN (\A x \in S : x = 0) /\ (\A y \in S : y = 1)
+====
+"#;
+    let err_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let base = Arc::new(load(err_let_src, err_cfg));
+    let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let want = explore(base.as_ref(), &opts);
+    let (_m, got) = check(base, &opts, 4).expect("compiled check");
+    assert!(matches!(want.outcome, Outcome::Error(_)), "interpreter should error on out-of-domain f[k]");
+    assert!(matches!(got.outcome, Outcome::Error(_)), "compiled check must preserve f[k] error, got {:?}", got.outcome);
+}
+
+#[test]
+fn standalone_c_symview_packed_seq_multiword_map_and_ordered_edges() {
+    // 1. Packed 64-element 3-bit Seq of model values under SymView (21 slots/word -> 4 words):
+    //    swapping only the last element (index 64, in word 3) must canonicalize identically to TLC.
+    let seq_src = r#"
+---- MODULE StandaloneSymViewPackedSeq ----
+EXTENDS Integers, Sequences, TLC
+CONSTANTS n1, n2, n3, n4, n5
+VARIABLES s, tag
+Init == s = [i \in 1..64 |-> IF i <= 62 THEN n1 ELSE IF i = 63 THEN n2 ELSE n4] /\ tag = 0
+Next ==
+    \/ (tag = 0 /\ tag' = 1 /\ s' = [s EXCEPT ![64] = n5])
+    \/ (tag = 0 /\ tag' = 2 /\ s' = [s EXCEPT ![63] = n3, ![64] = n5])
+    \/ (tag > 0 /\ UNCHANGED <<s, tag>>)
+V == s
+Sym == Permutations({n4, n5})
+====
+"#;
+    let seq_cfg = "CONSTANTS n1 = n1\n n2 = n2\n n3 = n3\n n4 = n4\n n5 = n5\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\n";
+    for workers in [1, 4] {
+        compare_with_interp(seq_src, seq_cfg, Options { workers, check_deadlock: false, ..Default::default() });
+    }
+
+    // 2. Multi-word (>64 key) dense Map under SymView: C comparator must compile and match interpreter.
+    let map_src = r#"
+---- MODULE StandaloneSymViewMultiwordMap ----
+EXTENDS Integers, TLC
+CONSTANTS n1, n2
+VARIABLES m
+N == {n1, n2}
+Init == m = [k \in (0..33) \X N |-> k[2]]
+Next ==
+    \/ (\E n \in N : <<34, n>> \notin DOMAIN m /\ m' = m @@ (<<34, n>> :> n))
+    \/ (UNCHANGED m)
+V == m
+Sym == Permutations(N)
+====
+"#;
+    let map_cfg = "CONSTANTS n1 = n1\n n2 = n2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\n";
+    for workers in [1, 4] {
+        compare_with_interp(map_src, map_cfg, Options { workers, check_deadlock: false, ..Default::default() });
+    }
+
+    // 3. Single-worker SYMMETRY + ACTION_CONSTRAINT still uses standalone C.
+    let ac_src = r#"
+---- MODULE StandaloneSymAC ----
+EXTENDS Integers, TLC
+CONSTANTS N
+VARIABLES st
+Init == st = [n \in N |-> 0]
+Next == \E n \in N : st[n] < 2 /\ st' = [st EXCEPT ![n] = @ + 1]
+AC == \E n \in N : st'[n] # st[n]
+Sym == Permutations(N)
+====
+"#;
+    let ac_cfg = "CONSTANTS N = {n1, n2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n";
+    compare_with_interp(ac_src, ac_cfg, Options { workers: 1, check_deadlock: false, ..Default::default() });
+
+    // 4. Ordered MT deadlock with earlier valid sibling preserves exact BFS prefix counts & trace.
+    let dl_prefix_src = r#"
+---- MODULE StandaloneOrdDlPrefix ----
+EXTENDS Integers
+VARIABLES x, hidden
+Init == x \in {0, 1} /\ hidden = 0
+Next ==
+    \/ (x = 0 /\ x' = 2 /\ hidden' = 0)
+    \/ (x = 2 /\ UNCHANGED <<x, hidden>>)
+V == x
+====
+"#;
+    let dl_prefix_cfg = "INIT Init\nNEXT Next\nVIEW V\n";
+    for workers in [1, 4] {
+        compare_with_interp(dl_prefix_src, dl_prefix_cfg, Options { workers, check_deadlock: true, ..Default::default() });
+    }
+
+    // 5. Ordered MT fixed FpSet boundary: reaching hard_at exactly succeeds, and an inadmissible
+    //    violating winner reports FpSetFull rather than InvariantViolated.
+    //    FpConfig::fixed(8) -> hard_at = (8/10)*9 + ((8%10)*9 + 9)/10 = 8 (wait: table min n is 1024 -> hard_at = 922).
+    //    Use a 1-var counter reaching 922 distinct states vs 923 where state 922 violates Inv.
+    let cap_ok_src = r#"
+---- MODULE StandaloneOrdCapOk ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\ h = 0
+Next == (x < 921 /\ x' = x + 1 /\ h' = h) \/ (x = 921 /\ UNCHANGED <<x, h>>)
+V == x
+Inv == x <= 921
+====
+"#;
+    let cap_cfg = "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\n";
+    let cap_opts = Options {
+        workers: 4,
+        check_deadlock: false,
+        fp: FpConfig::fixed(1024),
+        spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+        ..Default::default()
+    };
+    compare_with_interp(cap_ok_src, cap_cfg, cap_opts.clone());
+
+    let cap_viol_src = r#"
+---- MODULE StandaloneOrdCapViol ----
+EXTENDS Integers
+VARIABLES x, h
+Init == x = 0 /\ h = 0
+Next ==
+    \/ (x < 920 /\ x' = x + 1 /\ h' = h)
+    \/ (x = 920 /\ x' = 921 /\ h' = h)
+    \/ (x = 920 /\ x' = 922 /\ h' = h)
+V == x
+Inv == x # 922
+====
+"#;
+    let base = Arc::new(load(cap_viol_src, cap_cfg));
+    let (m, got) = check(base, &cap_opts, 4).expect("ordered cap viol check");
+    assert!(m.standalone_executed(), "expected standalone C to execute");
+    assert!(
+        matches!(got.outcome, Outcome::FpSetFull { .. }),
+        "inadmissible violating winner at hard_at+1 must report FpSetFull, got {:?}",
+        got.outcome
     );
 }

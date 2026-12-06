@@ -714,12 +714,12 @@ impl Lowerer<'_> {
         let mut ok = true;
         for b in bounds {
             let raw = self.extensional_set_expr(&b.set, env, st);
-            if self.bound_is_valid_set(&raw) && self.total_filter_predicate(&raw) && self.iter_bound(&raw) == Some(0) {
+            if self.bound_is_valid_set(&raw) && self.total_empty_domain(&raw) && self.iter_bound(&raw) == Some(0) {
                 empty = true;
                 continue;
             }
             let (typed, _) = self.typed_iter_in(raw, true);
-            if !self.bound_is_valid_set(&typed) || !self.total_filter_predicate(&typed) {
+            if !self.bound_is_valid_set(&typed) || !self.total_empty_domain(&typed) {
                 ok = false;
                 break;
             }

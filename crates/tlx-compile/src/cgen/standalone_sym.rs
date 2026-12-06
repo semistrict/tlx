@@ -373,12 +373,12 @@ impl SymCGen {
                     for wi in 0..bw {
                         writeln!(
                             out,
-                            "{pad}    uint64_t m{k} = ma{k}[{wi}]; while ({cvar} == 0 && m{k}) {{ uint32_t r{k} = {}u + (uint32_t)__builtin_ctzll(m{k}); m{k} &= m{k} - 1; size_t o{k} = {bw}u + (size_t)r{k} * {rw}u;",
+                            "{pad}    {{ uint64_t m{k} = ma{k}[{wi}]; while ({cvar} == 0 && m{k}) {{ uint32_t r{k} = {}u + (uint32_t)__builtin_ctzll(m{k}); m{k} &= m{k} - 1; size_t o{k} = {bw}u + (size_t)r{k} * {rw}u;",
                             wi * 64
                         )
                         .unwrap();
                         self.emit_cmp_orbit_wide(range, &format!("ma{k} + o{k}"), &format!("mb{k} + o{k}"), cvar, ind + 3, out)?;
-                        writeln!(out, "{pad}    }}").unwrap();
+                        writeln!(out, "{pad}    }} }}").unwrap();
                     }
                     writeln!(out, "{pad}  }}").unwrap();
                 }
@@ -509,9 +509,12 @@ impl SymCGen {
                         .unwrap();
                     }
                     SlotLayout::Bits(bits) => {
+                        let per = SlotLayout::per_word(bits);
                         writeln!(
                             out,
-                            "{pad}  if ({cvar} == 0 && qa{k}[0] > 0) {cvar} = tlx_cmpw(qa{k} + 1u, qb{k} + 1u, (uint32_t)((qa{k}[0] * {bits}u + 63u) / 64u)); }}"
+                            "{pad}  if ({cvar} == 0 && qa{k}[0] > 0) {cvar} = tlx_cmpw(qa{k} + 1u, qb{k} + 1u, (uint32_t)((qa{k}[0] + {}u) / {}u)); }}",
+                            per - 1,
+                            per
                         )
                         .unwrap();
                     }
@@ -656,7 +659,7 @@ impl SymCGen {
                 for wi in 0..bw {
                     writeln!(
                         out,
-                        "{pad}    uint64_t m{k} = ma{k}[{wi}]; while ({cvar} == 0 && m{k}) {{ uint32_t r{k} = {}u + (uint32_t)__builtin_ctzll(m{k}); m{k} &= m{k} - 1;",
+                        "{pad}    {{ uint64_t m{k} = ma{k}[{wi}]; while ({cvar} == 0 && m{k}) {{ uint32_t r{k} = {}u + (uint32_t)__builtin_ctzll(m{k}); m{k} &= m{k} - 1;",
                         wi * 64
                     )
                     .unwrap();
@@ -681,7 +684,7 @@ impl SymCGen {
                             self.emit_cmp_tlc_word1(range, &rnode, &format!("xa{k}"), &format!("xb{k}"), cvar, ind + 3, out)?;
                         }
                     }
-                    writeln!(out, "{pad}    }}").unwrap();
+                    writeln!(out, "{pad}    }} }}").unwrap();
                 }
                 writeln!(out, "{pad}  }} }}").unwrap();
             }

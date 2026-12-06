@@ -178,21 +178,40 @@ static inline void tlx_stat_set_u32(uint32_t *p, uint32_t v) {
   __atomic_store_n(p, v, __ATOMIC_RELAXED);
 }
 
+static inline int tlx_mem_reserve(size_t *alloc_bytes, size_t maxmem, int can_spill, size_t bytes) {
+  size_t now = __atomic_fetch_add(alloc_bytes, bytes, __ATOMIC_RELAXED) + bytes;
+  if (maxmem != SIZE_MAX && can_spill && now > maxmem) {
+    __atomic_fetch_sub(alloc_bytes, bytes, __ATOMIC_RELAXED);
+    return 0;
+  }
+  return 1;
+}
+
 typedef struct {
   pthread_mutex_t mu;
   uint64_t *chunks[TLX_OVF_MAX_CHUNKS];
   uint32_t len;
+  size_t *alloc_bytes;
+  size_t maxmem;
+  int can_spill;
 } tlx_overflow;
 
-static void tlx_ovf_init(tlx_overflow *o) {
+static void tlx_ovf_init(tlx_overflow *o, size_t *alloc_bytes, size_t maxmem, int can_spill) {
   pthread_mutex_init(&o->mu, NULL);
   memset(o->chunks, 0, sizeof(o->chunks));
   o->len = 0;
+  o->alloc_bytes = alloc_bytes;
+  o->maxmem = maxmem;
+  o->can_spill = can_spill;
 }
 
 static void tlx_ovf_free(tlx_overflow *o) {
+  size_t bytes = (size_t)TLX_OVF_CHUNK_LEN * sizeof(uint64_t);
   for (uint32_t i = 0; i < TLX_OVF_MAX_CHUNKS; i++) {
-    if (o->chunks[i]) free(o->chunks[i]);
+    if (o->chunks[i]) {
+      free(o->chunks[i]);
+      if (o->alloc_bytes) __atomic_fetch_sub(o->alloc_bytes, bytes, __ATOMIC_RELAXED);
+    }
   }
   pthread_mutex_destroy(&o->mu);
 }
@@ -213,8 +232,14 @@ static int tlx_ovf_push(tlx_overflow *o, uint64_t fp, uint32_t *idx_out) {
   }
   uint64_t *ch = o->chunks[c];
   if (!ch) {
+    size_t bytes = (size_t)TLX_OVF_CHUNK_LEN * sizeof(uint64_t);
+    if (o->alloc_bytes && !tlx_mem_reserve(o->alloc_bytes, o->maxmem, o->can_spill, bytes)) {
+      pthread_mutex_unlock(&o->mu);
+      return 0;
+    }
     ch = (uint64_t *)calloc(TLX_OVF_CHUNK_LEN, sizeof(uint64_t));
     if (!ch) {
+      if (o->alloc_bytes) __atomic_fetch_sub(o->alloc_bytes, bytes, __ATOMIC_RELAXED);
       pthread_mutex_unlock(&o->mu);
       return 0;
     }
@@ -361,7 +386,7 @@ static int tlx_table_init(tlx_table *t, size_t n, int use_bitset, size_t maxmem,
     t->buf = NULL;
     return 0;
   }
-  tlx_ovf_init(t->ovf);
+  tlx_ovf_init(t->ovf, alloc_bytes, maxmem, can_spill);
   if (alloc_bytes) __atomic_fetch_add(alloc_bytes, t->buf_bytes, __ATOMIC_RELAXED);
   return 1;
 }
@@ -427,15 +452,6 @@ static void tlx_slab_free_all(tlx_slab *s) {
     free(s);
     s = nx;
   }
-}
-
-static inline int tlx_mem_reserve(size_t *alloc_bytes, size_t maxmem, int can_spill, size_t bytes) {
-  size_t now = __atomic_fetch_add(alloc_bytes, bytes, __ATOMIC_RELAXED) + bytes;
-  if (maxmem != SIZE_MAX && can_spill && now > maxmem) {
-    __atomic_fetch_sub(alloc_bytes, bytes, __ATOMIC_RELAXED);
-    return 0;
-  }
-  return 1;
 }
 
 static uint8_t *tlx_slab_alloc(tlx_block_list *l, tlx_slab **free_list, size_t bytes,
@@ -633,7 +649,7 @@ typedef struct tlx_worker {
   const uint64_t *cur_logs;
   uint32_t cur_si;
   uint64_t cur_parent_log;
-  uint32_t cur_parent_gen;
+  uint64_t cur_parent_gen;
   uint32_t parent_new[TLX_BLOCK_CAP];
 
   /* Cross-state L1 prefetch ring */
@@ -1861,6 +1877,7 @@ static __attribute__((noinline)) int tlx_worker_grow_cands(tlx_worker *w) {
 }
 
 static inline int tlx_worker_push_cand(tlx_worker *w, uint64_t fp, uint64_t key, uint64_t parent_log, const uint64_t *words) {
+  if (__builtin_expect(w->cand_len >= (size_t)UINT32_MAX, 0)) return 0;
   if (__builtin_expect(w->cand_len == w->cand_cap, 0)) {
     if (!tlx_worker_grow_cands(w)) return 0;
   }
@@ -2135,7 +2152,7 @@ static inline int tlx_ring_push(tlx_worker *w, const uint64_t *s1) {
   sl->in_model = (uint8_t)in_model;
 #if TLX_REP_ORDER
   sl->parent_pos = w->cur_parent_pos;
-  sl->edge_idx = w->cur_parent_gen;
+  sl->edge_idx = w->cur_parent_gen >= (1ULL << 24) ? (1u << 24) : (uint32_t)w->cur_parent_gen;
 #endif
   w->ring_tail++;
   w->cur_parent_gen++;

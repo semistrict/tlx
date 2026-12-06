@@ -983,7 +983,7 @@ impl Lowerer<'_> {
         let s = self.extensional_set_expr(&b.set, &penv, st);
         if self.bound_is_valid_set(&s)
             && !self.hir_volatile(&b.set, &penv, 0)
-            && self.total_filter_predicate(&s)
+            && self.total_empty_domain(&s)
             && self.iter_bound(&s) == Some(0)
         {
             let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
@@ -1031,7 +1031,7 @@ impl Lowerer<'_> {
         let s = self.extensional_set_expr(&b.set, &penv, st);
         if self.bound_is_valid_set(&s)
             && !self.hir_volatile(&b.set, &penv, 0)
-            && self.total_filter_predicate(&s)
+            && self.total_empty_domain(&s)
             && self.iter_bound(&s) == Some(0)
         {
             return Some(self.zero_enc(sid));
@@ -1067,11 +1067,7 @@ impl Lowerer<'_> {
         const MAX_UNIVERSE: u64 = 256;
         let s = self.expr_with_mode(arg, env, st, mode);
         let s = self.set_operand(s);
-        if self.bound_is_valid_set(&s)
-            && !self.hir_volatile(arg, env, 0)
-            && self.total_filter_predicate(&s)
-            && self.iter_bound(&s) == Some(0)
-        {
+        if self.bound_is_valid_set(&s) && !self.hir_volatile(arg, env, 0) && self.total_empty_domain(&s) && self.iter_bound(&s) == Some(0) {
             let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });
             return Some(self.zero_enc(empty_sid));
         }
@@ -1237,7 +1233,7 @@ impl Lowerer<'_> {
         let s = self.extensional_set_expr(&b.set, env, st);
         if self.bound_is_valid_set(&s)
             && !self.hir_volatile(&b.set, env, 0)
-            && self.total_filter_predicate(&s)
+            && self.total_empty_domain(&s)
             && self.iter_bound(&s) == Some(0)
         {
             let empty_sid = self.sid(&Shape::Set { elem: Box::new(Shape::Never), max_card: 0 });

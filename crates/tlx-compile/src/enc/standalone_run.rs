@@ -94,7 +94,8 @@ pub(super) fn needs_cold_warmup(m: &EncModel, closed: bool, settings: &Settings)
     let Some(src) = m.standalone_src.as_deref() else {
         return false;
     };
-    if src.len() <= 100_000 {
+    let model_bytes = src.len().saturating_sub(crate::cgen::standalone::BASE_HEADER_BYTES);
+    if model_bytes <= 40_000 {
         return false;
     }
     let build_opts = BuildOptions::default();
@@ -118,7 +119,7 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
     };
     let build_opts = BuildOptions::default();
     let fp_cfg = opts.fp.within(opts.maxmem);
-    let can_spill = !fp_cfg.fixed && opts.spill.enabled();
+    let can_spill = opts.spill.enabled();
     let use_pgo = tlx_base::knobs::Env::process().flag("TLX_PGO");
     let build_started = Instant::now();
     let exe = if use_pgo {

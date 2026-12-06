@@ -312,7 +312,6 @@ fn run_check(
                             (p.init_done)(wr.stats.init_generated, wr.stats.init_distinct);
                         }
                     }
-                    m_jit.standalone_src = m.standalone_src.take();
                     m = m_jit;
                     Some(wr)
                 } else {
@@ -329,7 +328,10 @@ fn run_check(
             } else {
                 ran_standalone = true;
                 match super::standalone_run::try_run(&m, opts, settings, &mut init_announced) {
-                    super::standalone_run::StandaloneOutcome::Done(report) => (*report, None),
+                    super::standalone_run::StandaloneOutcome::Done(report) => {
+                        m.standalone_executed = true;
+                        (*report, None)
+                    }
                     other => {
                         if matches!(other, super::standalone_run::StandaloneOutcome::Unavailable) {
                             prefer_standalone = false;

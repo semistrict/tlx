@@ -1331,7 +1331,7 @@ impl Lowerer<'_> {
         let s = self.extensional_set_expr(&b.set, env, st);
         if self.bound_is_valid_set(&s)
             && !self.hir_volatile(&b.set, env, 0)
-            && self.total_filter_predicate(&s)
+            && self.total_empty_domain(&s)
             && self.iter_bound(&s) == Some(0)
         {
             return Some(self.zero_enc(sid));
@@ -1344,7 +1344,7 @@ impl Lowerer<'_> {
         if !src.is_typed_source() {
             return None;
         }
-        if self.iter_bound(&src) == Some(0) && !self.hir_volatile(&b.set, env, 0) && self.total_filter_predicate(&src) {
+        if self.iter_bound(&src) == Some(0) && !self.hir_volatile(&b.set, env, 0) && self.total_empty_domain(&src) {
             return Some(self.zero_enc(sid));
         }
         let t = self.iter_temp(ety, &src);
@@ -1385,7 +1385,7 @@ impl Lowerer<'_> {
         let s = self.extensional_set_expr(&bound.set, env, st);
         if self.bound_is_valid_set(&s)
             && !self.hir_volatile(&bound.set, env, 0)
-            && self.total_filter_predicate(&s)
+            && self.total_empty_domain(&s)
             && self.iter_bound(&s) == Some(0)
         {
             return Some(self.zero_enc(sid));

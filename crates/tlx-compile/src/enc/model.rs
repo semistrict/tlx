@@ -172,6 +172,9 @@ pub struct EncModel {
     /// Generated standalone whole-program C executable source (None if not
     /// pure-C eligible or value-store / VIEW / unsupported symmetry is active).
     pub(super) standalone_src: Option<String>,
+    /// Whether the whole-program standalone C executable actually ran and
+    /// produced the final report for this model.
+    pub(super) standalone_executed: bool,
     /// Generated native code (None if disabled, nothing is native or the
     /// C build failed); built in the background, so it may not be loaded
     /// yet.
@@ -466,12 +469,11 @@ impl EncModel {
                     .map(|(c, f)| (Some(c), f)),
                 _ => None,
             };
-            let rep_order = base.needs_representative_order();
-            let rep_order_ok = !rep_order
-                || (base.action_property_names().is_empty()
-                    && base.constraint_exprs().is_empty()
-                    && base.action_constraint_exprs().is_empty());
-            standalone_fp_ok.filter(|_| rep_order_ok).and_then(|(symmetry_fp_c, fp_fallible)| {
+            let rep_order = base.needs_representative_order()
+                && base.action_property_names().is_empty()
+                && base.constraint_exprs().is_empty()
+                && base.action_constraint_exprs().is_empty();
+            standalone_fp_ok.and_then(|(symmetry_fp_c, fp_fallible)| {
                 verified.as_ref().ok().and_then(|v| {
                     let spec = crate::cgen::standalone::StandaloneSpec {
                         n_user_invs: base.invariant_names().len().min(invariants.len()),
@@ -599,6 +601,7 @@ impl EncModel {
             fast,
             fast_regions,
             standalone_src,
+            standalone_executed: false,
             native,
             paranoid: settings.paranoid,
             inject: settings.inject,
@@ -866,6 +869,11 @@ impl EncModel {
     /// Generated standalone C source when this model is eligible for whole-program C execution.
     pub fn standalone_src(&self) -> Option<&str> {
         self.standalone_src.as_deref()
+    }
+
+    /// Whether the standalone C executable actually executed and produced this check's report.
+    pub fn standalone_executed(&self) -> bool {
+        self.standalone_executed
     }
 
     pub(super) fn set_transient_fallback(on: bool) {
