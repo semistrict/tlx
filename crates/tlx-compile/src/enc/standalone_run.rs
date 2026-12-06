@@ -79,6 +79,7 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
     let fp_cfg = opts.fp.within(opts.maxmem);
     let can_spill = !fp_cfg.fixed && opts.spill.enabled();
     let use_pgo = tlx_base::knobs::Env::process().flag("TLX_PGO");
+    let build_started = Instant::now();
     let exe = if use_pgo {
         let train_fp_init = if fp_cfg.limit >= (1 << 21) && !fp_cfg.fixed { 1usize << 21 } else { fp_cfg.initial };
         let train_args = vec![
@@ -117,6 +118,16 @@ pub(super) fn try_run(m: &EncModel, opts: &Options, settings: &Settings, init_an
             }
         }
     };
+    let n_acts = m.base.actions().len();
+    let n_invs = m.base.invariant_names().len();
+    tlx_base::diag::emit(
+        tlx_base::diag::Topic::Compile,
+        format_args!(
+            "native code: {n_acts}/{n_acts} actions, {n_invs}/{n_invs} invariants, Init (standalone C{}, {:.2}s)",
+            if use_pgo { " PGO" } else { "" },
+            build_started.elapsed().as_secs_f64()
+        ),
+    );
 
     let started = Instant::now();
     let mut cmd = Command::new(&exe);
